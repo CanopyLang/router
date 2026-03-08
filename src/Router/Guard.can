@@ -1,0 +1,136 @@
+module Router.Guard exposing
+    ( Guard
+    , GuardResult(..)
+    , requireAuth
+    , check
+    , checkAsync
+    , all
+    , allow
+    )
+
+
+{-| Route guards that run before navigation completes.
+
+Guards can allow, redirect, or block navigation. They receive the target
+URL and the current model, enabling both synchronous checks (is the user
+logged in?) and asynchronous checks (validate session with server).
+
+
+# Types
+
+@docs Guard, GuardResult
+
+
+# Creating Guards
+
+@docs requireAuth, check, checkAsync, allow
+
+
+# Combining Guards
+
+@docs all
+
+-}
+
+
+import Task exposing (Task)
+
+
+
+-- TYPES
+
+
+{-| The result of a guard check.
+-}
+type GuardResult
+    = Allow
+    | Redirect String
+    | Block
+
+
+{-| A guard receives the target URL and the current model, and returns
+a Task that resolves to a GuardResult. This allows async checks
+(e.g., verifying a session token with the server).
+-}
+type alias Guard model =
+    String -> model -> Task Never GuardResult
+
+
+
+-- CREATING GUARDS
+
+
+{-| Create a guard that checks a model predicate. If the predicate returns
+False, the guard redirects to the given URL.
+
+    requireAuth .isLoggedIn "/login"
+
+-}
+requireAuth : (model -> Bool) -> String -> Guard model
+requireAuth predicate redirectUrl =
+    \_ model ->
+        if predicate model then
+            Task.succeed Allow
+
+        else
+            Task.succeed (Redirect redirectUrl)
+
+
+{-| Create a guard from a synchronous predicate.
+Returns Allow if True, Block if False.
+-}
+check : (model -> Bool) -> Guard model
+check predicate =
+    \_ model ->
+        if predicate model then
+            Task.succeed Allow
+
+        else
+            Task.succeed Block
+
+
+{-| Create a guard that performs an async check.
+
+    checkAsync (\url model -> validateSession model.token)
+
+-}
+checkAsync : (String -> model -> Task Never GuardResult) -> Guard model
+checkAsync guardFn =
+    guardFn
+
+
+{-| A guard that always allows navigation. Useful as a default.
+-}
+allow : Guard model
+allow =
+    \_ _ -> Task.succeed Allow
+
+
+{-| Combine multiple guards. All must Allow for navigation to proceed.
+The first non-Allow result wins.
+-}
+all : List (Guard model) -> Guard model
+all guards =
+    \url model ->
+        runGuards guards url model
+
+
+runGuards : List (Guard model) -> String -> model -> Task Never GuardResult
+runGuards guards url model =
+    case guards of
+        [] ->
+            Task.succeed Allow
+
+        guard :: rest ->
+            guard url model
+                |> Task.andThen (checkGuardResult rest url model)
+
+
+checkGuardResult : List (Guard model) -> String -> model -> GuardResult -> Task Never GuardResult
+checkGuardResult rest url model result =
+    case result of
+        Allow ->
+            runGuards rest url model
+
+        _ ->
+            Task.succeed result

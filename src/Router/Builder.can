@@ -1,0 +1,186 @@
+module Router.Builder exposing
+    ( toUrl
+    , toUrlWithParams
+    , fromUrl
+    , toUrlString
+    )
+
+
+{-| URL generation from route values.
+
+Thin wrapper over the route codec's print function with helpers for
+absolute URLs, query parameters, and fragment handling.
+
+
+# URL Generation
+
+@docs toUrl, toUrlWithParams
+
+
+# URL Conversion
+
+@docs fromUrl, toUrlString
+
+-}
+
+
+import Dict exposing (Dict)
+import Router.Route as Route exposing (Route, RouteParts)
+import Url exposing (Url)
+
+
+
+-- URL GENERATION
+
+
+{-| Generate a URL path string from a route value using the codec's printer.
+
+    toUrl userRoute "alice"
+    -- "/users/alice"
+
+-}
+toUrl : Route a -> a -> String
+toUrl route value =
+    Route.print route value
+
+
+{-| Generate a URL with additional query parameters appended
+beyond those defined in the route codec.
+-}
+toUrlWithParams : Route a -> a -> List ( String, String ) -> String
+toUrlWithParams route value extraParams =
+    let
+        baseUrl =
+            Route.print route value
+
+        extraStr =
+            formatExtraParams extraParams
+    in
+    appendParams baseUrl extraStr
+
+
+formatExtraParams : List ( String, String ) -> String
+formatExtraParams params =
+    case params of
+        [] ->
+            ""
+
+        _ ->
+            String.join "&" (List.map formatPair params)
+
+
+formatPair : ( String, String ) -> String
+formatPair ( key, value ) =
+    key ++ "=" ++ value
+
+
+appendParams : String -> String -> String
+appendParams url paramStr =
+    if String.isEmpty paramStr then
+        url
+
+    else if String.contains "?" url then
+        url ++ "&" ++ paramStr
+
+    else
+        url ++ "?" ++ paramStr
+
+
+
+-- URL CONVERSION
+
+
+{-| Convert a Url.Url to RouteParts for use with the codec layer.
+Handles both path-based and hash-based routing modes.
+-}
+fromUrl : Url -> RouteParts
+fromUrl url =
+    let
+        pathStr =
+            url.path
+
+        queryDict =
+            parseQuery url.query
+    in
+    { segments = splitPath pathStr
+    , queryParams = queryDict
+    , fragment = url.fragment
+    }
+
+
+{-| Convert RouteParts back to a URL path string.
+-}
+toUrlString : RouteParts -> String
+toUrlString parts =
+    let
+        pathStr =
+            "/" ++ String.join "/" parts.segments
+
+        queryStr =
+            formatQueryDict parts.queryParams
+
+        fragStr =
+            formatFragment parts.fragment
+    in
+    pathStr ++ queryStr ++ fragStr
+
+
+
+-- HELPERS
+
+
+splitPath : String -> List String
+splitPath pathStr =
+    pathStr
+        |> String.split "/"
+        |> List.filter (not << String.isEmpty)
+
+
+parseQuery : Maybe String -> Dict String String
+parseQuery maybeQuery =
+    case maybeQuery of
+        Nothing ->
+            Dict.empty
+
+        Just qs ->
+            qs
+                |> String.split "&"
+                |> List.filterMap parseQueryPair
+                |> Dict.fromList
+
+
+parseQueryPair : String -> Maybe ( String, String )
+parseQueryPair pair =
+    case String.indexes "=" pair of
+        [] ->
+            Nothing
+
+        idx :: _ ->
+            Just
+                ( String.left idx pair
+                , String.dropLeft (idx + 1) pair
+                )
+
+
+formatQueryDict : Dict String String -> String
+formatQueryDict params =
+    let
+        pairs =
+            Dict.toList params
+    in
+    case pairs of
+        [] ->
+            ""
+
+        _ ->
+            "?" ++ String.join "&" (List.map formatPair pairs)
+
+
+formatFragment : Maybe String -> String
+formatFragment maybeFrag =
+    case maybeFrag of
+        Just frag ->
+            "#" ++ frag
+
+        Nothing ->
+            ""

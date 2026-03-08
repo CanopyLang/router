@@ -1,0 +1,578 @@
+module Router exposing
+    ( Model
+    , Msg(..)
+    , Config
+    , RouteEntry
+    , RouteState(..)
+    , RoutingMode(..)
+    , route
+    , withGuard
+    , withOnEnter
+    , withOnLeave
+    , init
+    , update
+    , subscriptions
+    , pushRoute
+    , replaceRoute
+    , currentRoute
+    , isLoading
+    , onUrlRequest
+    , onUrlChange
+    , link
+    , extractRoute
+    , urlToString
+    , matchUrl
+    , hashToParts
+    , urlToParts
+    , findEntry
+    , matchEntries
+    )
+
+
+{-| Type-safe router for Canopy SPAs.
+
+Ties together bidirectional route codecs, guards, transition hooks,
+and TEA integration. Use with `Browser.application`.
+
+
+# Model
+
+@docs Model, RouteState
+
+
+# Configuration
+
+@docs Config, RouteEntry, RoutingMode, route, withGuard, withOnEnter, withOnLeave
+
+
+# TEA Integration
+
+@docs Msg, init, update, subscriptions
+
+
+# Navigation
+
+@docs pushRoute, replaceRoute, onUrlRequest, onUrlChange, link
+
+
+# Querying
+
+@docs currentRoute, isLoading
+
+-}
+
+
+import Browser
+import Browser.Navigation as Nav
+import Dict
+import Html exposing (Html)
+import Html.Attributes
+import Router.Builder as Builder
+import Router.Guard exposing (Guard, GuardResult(..))
+import Router.Route as Route exposing (Route, RouteParts)
+import Task exposing (Task)
+import Url exposing (Url)
+
+
+
+-- TYPES
+
+
+{-| The router model, stored as part of the application model.
+-}
+type alias Model route =
+    { current : RouteState route
+    , previous : Maybe route
+    , key : Nav.Key
+    , pending : Maybe route
+    }
+
+
+{-| The resolved state of a route after parsing and guard checks.
+-}
+type RouteState route
+    = NotFound
+    | Loading route
+    | Loaded route
+    | Blocked
+
+
+{-| Messages the router produces internally.
+-}
+type Msg route msg
+    = UrlChanged Url
+    | UrlRequested Browser.UrlRequest
+    | GuardResolved route GuardResult
+    | UserMsg msg
+
+
+{-| Whether to use path-based routing (pushState) or hash-based routing.
+-}
+type RoutingMode
+    = PathRouting
+    | HashRouting
+
+
+{-| Full router configuration.
+-}
+type alias Config route model msg =
+    { routes : List (RouteEntry route model msg)
+    , notFound : Url -> route
+    , mode : RoutingMode
+    , onRouteChange : route -> msg
+    }
+
+
+{-| An existential wrapper for route entries with different parameter types.
+-}
+type RouteEntry route model msg
+    = RouteEntry
+        { parse : Url -> Maybe route
+        , print : route -> Maybe String
+        , guards : List (Guard model)
+        , onEnter : Maybe (route -> msg)
+        , onLeave : Maybe (route -> msg)
+        }
+
+
+
+-- BUILDING ROUTE ENTRIES
+
+
+{-| Create a RouteEntry from a route codec and conversion functions.
+
+    route homeRoute (\() -> Home) (\r -> case r of Home -> Just (); _ -> Nothing)
+
+-}
+route : Route a -> (a -> route) -> (route -> Maybe a) -> RouteEntry route model msg
+route codec toRoute fromRoute =
+    RouteEntry
+        { parse = parseWithCodec codec toRoute
+        , print = printWithCodec codec fromRoute
+        , guards = []
+        , onEnter = Nothing
+        , onLeave = Nothing
+        }
+
+
+parseWithCodec : Route a -> (a -> route) -> Url -> Maybe route
+parseWithCodec codec toRoute url =
+    let
+        parts =
+            Builder.fromUrl url
+    in
+    case tryParse codec parts of
+        Just value ->
+            Just (toRoute value)
+
+        Nothing ->
+            Nothing
+
+
+tryParse : Route a -> RouteParts -> Maybe a
+tryParse (Route.Route codec) parts =
+    case codec.parse parts of
+        Just ( value, remaining ) ->
+            if List.isEmpty remaining.segments then
+                Just value
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+printWithCodec : Route a -> (route -> Maybe a) -> route -> Maybe String
+printWithCodec codec fromRoute routeVal =
+    case fromRoute routeVal of
+        Just value ->
+            Just (Route.print codec value)
+
+        Nothing ->
+            Nothing
+
+
+{-| Add a guard to a route entry.
+-}
+withGuard : Guard model -> RouteEntry route model msg -> RouteEntry route model msg
+withGuard guard (RouteEntry entry) =
+    RouteEntry { entry | guards = entry.guards ++ [ guard ] }
+
+
+{-| Add an onEnter hook. Fires after the route is loaded.
+-}
+withOnEnter : (route -> msg) -> RouteEntry route model msg -> RouteEntry route model msg
+withOnEnter hook (RouteEntry entry) =
+    RouteEntry { entry | onEnter = Just hook }
+
+
+{-| Add an onLeave hook. Fires when navigating away from this route.
+-}
+withOnLeave : (route -> msg) -> RouteEntry route model msg -> RouteEntry route model msg
+withOnLeave hook (RouteEntry entry) =
+    RouteEntry { entry | onLeave = Just hook }
+
+
+
+-- TEA INTEGRATION
+
+
+{-| Initialize the router. Call this in your application's init function.
+-}
+init : Config route model msg -> Url -> Nav.Key -> ( Model route, Cmd (Msg route msg) )
+init config url key =
+    let
+        matchedRoute =
+            matchUrl config url
+
+        model =
+            { current = Loading matchedRoute
+            , previous = Nothing
+            , key = key
+            , pending = Nothing
+            }
+
+        entry =
+            findEntry config matchedRoute
+
+        cmd =
+            runGuardsForEntry entry (urlToString config.mode url) matchedRoute
+    in
+    ( model, cmd )
+
+
+{-| Handle router messages. Call this from your application's update function.
+-}
+update : Config route model msg -> Msg route msg -> Model route -> model -> ( Model route, Cmd (Msg route msg) )
+update config msg model appModel =
+    case msg of
+        UrlChanged url ->
+            handleUrlChanged config url model appModel
+
+        UrlRequested request ->
+            handleUrlRequested config request model
+
+        GuardResolved routeVal result ->
+            handleGuardResolved config routeVal result model
+
+        UserMsg _ ->
+            ( model, Cmd.none )
+
+
+handleUrlChanged : Config route model msg -> Url -> Model route -> model -> ( Model route, Cmd (Msg route msg) )
+handleUrlChanged config url model appModel =
+    let
+        matchedRoute =
+            matchUrl config url
+
+        leaveCmd =
+            generateLeaveCmd config model
+
+        entry =
+            findEntry config matchedRoute
+
+        guardCmd =
+            runGuardsForEntry entry (urlToString config.mode url) matchedRoute
+
+        newModel =
+            { model
+                | current = Loading matchedRoute
+                , previous = extractRoute model.current
+                , pending = Just matchedRoute
+            }
+    in
+    ( newModel, Cmd.batch [ leaveCmd, guardCmd ] )
+
+
+handleUrlRequested : Config route model msg -> Browser.UrlRequest -> Model route -> ( Model route, Cmd (Msg route msg) )
+handleUrlRequested config request model =
+    case request of
+        Browser.Internal url ->
+            ( model, Nav.pushUrl model.key (urlToString config.mode url) )
+
+        Browser.External href ->
+            ( model, Nav.load href )
+
+
+handleGuardResolved : Config route model msg -> route -> GuardResult -> Model route -> ( Model route, Cmd (Msg route msg) )
+handleGuardResolved config routeVal result model =
+    case result of
+        Allow ->
+            let
+                entry =
+                    findEntry config routeVal
+
+                enterCmd =
+                    generateEnterCmd entry routeVal
+
+                changeCmd =
+                    Task.succeed (config.onRouteChange routeVal)
+                        |> Task.perform UserMsg
+            in
+            ( { model | current = Loaded routeVal, pending = Nothing }
+            , Cmd.batch [ enterCmd, changeCmd ]
+            )
+
+        Redirect url ->
+            ( { model | current = Blocked, pending = Nothing }
+            , Nav.pushUrl model.key url
+            )
+
+        Block ->
+            ( { model | current = Blocked, pending = Nothing }
+            , Cmd.none
+            )
+
+
+{-| Subscriptions the router needs (currently none, reserved for future use).
+-}
+subscriptions : Config route model msg -> Model route -> Sub (Msg route msg)
+subscriptions _ _ =
+    Sub.none
+
+
+
+-- NAVIGATION
+
+
+{-| Navigate to a route programmatically by pushing a new URL.
+-}
+pushRoute : Route a -> a -> Model route -> Cmd (Msg route msg)
+pushRoute codec value model =
+    Nav.pushUrl model.key (Route.print codec value)
+
+
+{-| Navigate to a route by replacing the current URL (no history entry).
+-}
+replaceRoute : Route a -> a -> Model route -> Cmd (Msg route msg)
+replaceRoute codec value model =
+    Nav.replaceUrl model.key (Route.print codec value)
+
+
+{-| Handle Browser.UrlRequest values from onUrlRequest.
+-}
+onUrlRequest : Browser.UrlRequest -> Msg route msg
+onUrlRequest =
+    UrlRequested
+
+
+{-| Handle URL changes from the browser (back/forward buttons).
+-}
+onUrlChange : Url -> Msg route msg
+onUrlChange =
+    UrlChanged
+
+
+
+-- QUERYING
+
+
+{-| Get the currently loaded route, if any.
+-}
+currentRoute : Model route -> Maybe route
+currentRoute model =
+    case model.current of
+        Loaded r ->
+            Just r
+
+        _ ->
+            Nothing
+
+
+{-| Check if the router is currently loading a route.
+-}
+isLoading : Model route -> Bool
+isLoading model =
+    case model.current of
+        Loading _ ->
+            True
+
+        _ ->
+            False
+
+
+
+-- VIEW
+
+
+{-| Generate a link element for a route.
+-}
+link : Config route model msg -> Route a -> a -> List (Html.Attribute (Msg route msg)) -> List (Html (Msg route msg)) -> Html (Msg route msg)
+link config codec value attrs children =
+    let
+        url =
+            Route.print codec value
+
+        hrefAttr =
+            case config.mode of
+                PathRouting ->
+                    Html.Attributes.href url
+
+                HashRouting ->
+                    Html.Attributes.href ("#" ++ url)
+    in
+    Html.a (hrefAttr :: attrs) children
+
+
+
+-- INTERNAL HELPERS
+
+
+matchUrl : Config route model msg -> Url -> route
+matchUrl config url =
+    let
+        parts =
+            urlToParts config.mode url
+    in
+    matchParts config.routes parts url config.notFound
+
+
+urlToParts : RoutingMode -> Url -> RouteParts
+urlToParts mode url =
+    case mode of
+        PathRouting ->
+            Builder.fromUrl url
+
+        HashRouting ->
+            hashToParts url
+
+
+hashToParts : Url -> RouteParts
+hashToParts url =
+    case url.fragment of
+        Just hashPath ->
+            Route.fromUrlPath hashPath
+
+        Nothing ->
+            Route.emptyParts
+
+
+matchParts : List (RouteEntry route model msg) -> RouteParts -> Url -> (Url -> route) -> route
+matchParts entries _ url notFound =
+    matchEntries entries url notFound
+
+
+matchEntries : List (RouteEntry route model msg) -> Url -> (Url -> route) -> route
+matchEntries entries url notFound =
+    case entries of
+        [] ->
+            notFound url
+
+        (RouteEntry entry) :: rest ->
+            case entry.parse url of
+                Just routeVal ->
+                    routeVal
+
+                Nothing ->
+                    matchEntries rest url notFound
+
+
+findEntry : Config route model msg -> route -> Maybe (RouteEntry route model msg)
+findEntry config routeVal =
+    findMatchingEntry config.routes routeVal
+
+
+findMatchingEntry : List (RouteEntry route model msg) -> route -> Maybe (RouteEntry route model msg)
+findMatchingEntry entries routeVal =
+    case entries of
+        [] ->
+            Nothing
+
+        ((RouteEntry entry) as fullEntry) :: rest ->
+            case entry.print routeVal of
+                Just _ ->
+                    Just fullEntry
+
+                Nothing ->
+                    findMatchingEntry rest routeVal
+
+
+runGuardsForEntry : Maybe (RouteEntry route model msg) -> String -> route -> Cmd (Msg route msg)
+runGuardsForEntry maybeEntry url routeVal =
+    case maybeEntry of
+        Nothing ->
+            resolveGuardCmd routeVal Allow
+
+        Just (RouteEntry entry) ->
+            case entry.guards of
+                [] ->
+                    resolveGuardCmd routeVal Allow
+
+                _ ->
+                    Cmd.none
+
+
+resolveGuardCmd : route -> GuardResult -> Cmd (Msg route msg)
+resolveGuardCmd routeVal result =
+    Task.succeed (GuardResolved routeVal result)
+        |> Task.perform identity
+
+
+generateLeaveCmd : Config route model msg -> Model route -> Cmd (Msg route msg)
+generateLeaveCmd config model =
+    case model.current of
+        Loaded routeVal ->
+            let
+                entry =
+                    findEntry config routeVal
+            in
+            case entry of
+                Just (RouteEntry e) ->
+                    case e.onLeave of
+                        Just hook ->
+                            Task.succeed (hook routeVal)
+                                |> Task.perform UserMsg
+
+                        Nothing ->
+                            Cmd.none
+
+                Nothing ->
+                    Cmd.none
+
+        _ ->
+            Cmd.none
+
+
+generateEnterCmd : Maybe (RouteEntry route model msg) -> route -> Cmd (Msg route msg)
+generateEnterCmd maybeEntry routeVal =
+    case maybeEntry of
+        Just (RouteEntry entry) ->
+            case entry.onEnter of
+                Just hook ->
+                    Task.succeed (hook routeVal)
+                        |> Task.perform UserMsg
+
+                Nothing ->
+                    Cmd.none
+
+        Nothing ->
+            Cmd.none
+
+
+extractRoute : RouteState route -> Maybe route
+extractRoute state =
+    case state of
+        Loaded r ->
+            Just r
+
+        Loading r ->
+            Just r
+
+        _ ->
+            Nothing
+
+
+urlToString : RoutingMode -> Url -> String
+urlToString mode url =
+    case mode of
+        PathRouting ->
+            Url.toString url
+
+        HashRouting ->
+            case url.fragment of
+                Just frag ->
+                    frag
+
+                Nothing ->
+                    "/"

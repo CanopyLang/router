@@ -1,0 +1,695 @@
+module Router.Route exposing
+    ( Route(..)
+    , RouteParts
+    , Param(..)
+    , parse
+    , print
+    , s
+    , segment
+    , int
+    , float
+    , slash
+    , map
+    , oneOf
+    , top
+    , queryParam
+    , requiredParam
+    , withFragment
+    , stringParam
+    , intParam
+    , floatParam
+    , boolParam
+    , custom
+    , prefix
+    , lazy
+    , emptyParts
+    , fromUrlPath
+    )
+
+
+{-| Bidirectional route codecs. A single definition produces both a URL parser
+and a URL printer, making it structurally impossible for them to diverge.
+
+Inspired by PureScript's routing-duplex, adapted for Canopy's type system.
+
+
+# Route Type
+
+@docs Route, RouteParts
+
+
+# Primitives
+
+@docs s, segment, int, float, top, custom
+
+
+# Composition
+
+@docs slash, map, oneOf, prefix, lazy
+
+
+# Query Parameters
+
+@docs Param, queryParam, requiredParam, stringParam, intParam, floatParam, boolParam
+
+
+# Fragments
+
+@docs withFragment
+
+
+# Running
+
+@docs parse, print
+
+-}
+
+
+import Dict exposing (Dict)
+
+
+
+-- TYPES
+
+
+{-| A bidirectional route codec. Contains both a parser (URL -> Maybe a)
+and a printer (a -> URL). When you define a route once, you get both
+directions for free.
+-}
+type Route a
+    = Route
+        { parse : RouteParts -> Maybe ( a, RouteParts )
+        , print : a -> RouteParts
+        }
+
+
+{-| Internal representation of a URL broken into components for parsing/printing.
+-}
+type alias RouteParts =
+    { segments : List String
+    , queryParams : Dict String String
+    , fragment : Maybe String
+    }
+
+
+{-| A codec for query parameter values.
+-}
+type Param a
+    = Param
+        { parse : String -> Maybe a
+        , print : a -> String
+        }
+
+
+
+-- RUNNING
+
+
+{-| Parse a URL path string into a route value using the codec.
+
+    parse (s "users" |> slash segment) "/users/alice"
+    -- Just "alice"
+
+-}
+parse : Route a -> String -> Maybe a
+parse (Route codec) urlString =
+    let
+        parts =
+            fromUrlPath urlString
+    in
+    case codec.parse parts of
+        Just ( value, remaining ) ->
+            if List.isEmpty remaining.segments then
+                Just value
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+{-| Print a route value into a URL path string using the codec.
+
+    print (s "users" |> slash segment) "alice"
+    -- "/users/alice"
+
+-}
+print : Route a -> a -> String
+print (Route codec) value =
+    let
+        parts =
+            codec.print value
+    in
+    partsToString parts
+
+
+
+-- PRIMITIVES
+
+
+{-| Match a literal path segment. Succeeds when the segment equals the
+given string during parsing; emits that string during printing.
+
+    s "users"  -- matches "/users", prints "/users"
+
+-}
+s : String -> Route ()
+s literal =
+    Route
+        { parse = parseLiteral literal
+        , print = \_ -> { emptyParts | segments = [ literal ] }
+        }
+
+
+parseLiteral : String -> RouteParts -> Maybe ( (), RouteParts )
+parseLiteral literal parts =
+    case parts.segments of
+        first :: rest ->
+            if first == literal then
+                Just ( (), { parts | segments = rest } )
+
+            else
+                Nothing
+
+        [] ->
+            Nothing
+
+
+{-| Capture a path segment as a String.
+
+    segment  -- matches "/alice", produces "alice"
+
+-}
+segment : Route String
+segment =
+    Route
+        { parse = parseSegment
+        , print = \str -> { emptyParts | segments = [ str ] }
+        }
+
+
+parseSegment : RouteParts -> Maybe ( String, RouteParts )
+parseSegment parts =
+    case parts.segments of
+        first :: rest ->
+            Just ( first, { parts | segments = rest } )
+
+        [] ->
+            Nothing
+
+
+{-| Capture a path segment and parse it as an Int.
+
+    int  -- matches "/42", produces 42; fails on "/abc"
+
+-}
+int : Route Int
+int =
+    custom String.toInt String.fromInt
+
+
+{-| Capture a path segment and parse it as a Float.
+-}
+float : Route Float
+float =
+    custom String.toFloat String.fromFloat
+
+
+{-| Match the root path with no segments.
+
+    parse top "/" == Just ()
+
+-}
+top : Route ()
+top =
+    Route
+        { parse = \parts -> Just ( (), parts )
+        , print = \_ -> emptyParts
+        }
+
+
+
+-- COMPOSITION
+
+
+{-| Sequence two route codecs. The left codec parses/prints first,
+then the right codec handles the remainder.
+
+    s "users" |> slash segment  -- matches "/users/alice"
+
+-}
+slash : Route b -> Route a -> Route ( a, b )
+slash (Route right) (Route left) =
+    Route
+        { parse = parseSlash left.parse right.parse
+        , print = printSlash left.print right.print
+        }
+
+
+parseSlash :
+    (RouteParts -> Maybe ( a, RouteParts ))
+    -> (RouteParts -> Maybe ( b, RouteParts ))
+    -> RouteParts
+    -> Maybe ( ( a, b ), RouteParts )
+parseSlash parseLeft parseRight parts =
+    case parseLeft parts of
+        Just ( leftVal, remaining ) ->
+            case parseRight remaining of
+                Just ( rightVal, final ) ->
+                    Just ( ( leftVal, rightVal ), final )
+
+                Nothing ->
+                    Nothing
+
+        Nothing ->
+            Nothing
+
+
+printSlash : (a -> RouteParts) -> (b -> RouteParts) -> ( a, b ) -> RouteParts
+printSlash printLeft printRight ( a, b ) =
+    mergeParts (printLeft a) (printRight b)
+
+
+{-| Map a route codec through a pair of functions (bidirectional).
+The first function converts from the codec's type to the target type
+(used during parsing). The second converts back (used during printing).
+
+    map UserId (\(UserId id) -> id) segment
+
+-}
+map : (a -> b) -> (b -> a) -> Route a -> Route b
+map toB fromB (Route codec) =
+    Route
+        { parse = parseMap toB codec.parse
+        , print = \b -> codec.print (fromB b)
+        }
+
+
+parseMap :
+    (a -> b)
+    -> (RouteParts -> Maybe ( a, RouteParts ))
+    -> RouteParts
+    -> Maybe ( b, RouteParts )
+parseMap f parseFn parts =
+    case parseFn parts of
+        Just ( value, remaining ) ->
+            Just ( f value, remaining )
+
+        Nothing ->
+            Nothing
+
+
+{-| Try multiple route codecs in order. The first one that succeeds wins.
+During printing, each codec is tried until one can print the value.
+
+    oneOf
+        [ map Home (\_ -> ()) top
+        , map Profile (\(Profile u) -> u) (s "users" |> slash segment)
+        ]
+
+-}
+oneOf : List (Route a) -> Route a
+oneOf routes =
+    Route
+        { parse = parseOneOf routes
+        , print = printOneOf routes
+        }
+
+
+parseOneOf : List (Route a) -> RouteParts -> Maybe ( a, RouteParts )
+parseOneOf routes parts =
+    case routes of
+        [] ->
+            Nothing
+
+        (Route codec) :: rest ->
+            case codec.parse parts of
+                Just result ->
+                    Just result
+
+                Nothing ->
+                    parseOneOf rest parts
+
+
+printOneOf : List (Route a) -> a -> RouteParts
+printOneOf routes value =
+    case routes of
+        [] ->
+            emptyParts
+
+        (Route codec) :: rest ->
+            codec.print value
+
+
+{-| Nest a route under a prefix. Sugar for `s prefix |> slash inner`.
+-}
+prefix : String -> Route a -> Route a
+prefix pfx inner =
+    s pfx
+        |> slash inner
+        |> map Tuple.second (\a -> ( (), a ))
+
+
+{-| Make a route codec that can handle recursive definitions.
+Necessary because Canopy does not allow recursive values.
+-}
+lazy : (() -> Route a) -> Route a
+lazy thunk =
+    Route
+        { parse =
+            \parts ->
+                let
+                    (Route codec) =
+                        thunk ()
+                in
+                codec.parse parts
+        , print =
+            \value ->
+                let
+                    (Route codec) =
+                        thunk ()
+                in
+                codec.print value
+        }
+
+
+
+-- QUERY PARAMETERS
+
+
+{-| An optional query parameter. During parsing, if the key is missing,
+produces Nothing. During printing, Nothing omits the parameter.
+
+    queryParam "page" intParam
+
+-}
+queryParam : String -> Param a -> Route (Maybe a)
+queryParam key (Param param) =
+    Route
+        { parse = parseQueryParam key param.parse
+        , print = printQueryParam key param.print
+        }
+
+
+parseQueryParam :
+    String
+    -> (String -> Maybe a)
+    -> RouteParts
+    -> Maybe ( Maybe a, RouteParts )
+parseQueryParam key parseFn parts =
+    case Dict.get key parts.queryParams of
+        Just rawValue ->
+            Just ( parseFn rawValue, { parts | queryParams = Dict.remove key parts.queryParams } )
+
+        Nothing ->
+            Just ( Nothing, parts )
+
+
+printQueryParam : String -> (a -> String) -> Maybe a -> RouteParts
+printQueryParam key printFn maybeValue =
+    case maybeValue of
+        Just value ->
+            { emptyParts | queryParams = Dict.singleton key (printFn value) }
+
+        Nothing ->
+            emptyParts
+
+
+{-| A required query parameter. Parsing fails if the key is missing.
+-}
+requiredParam : String -> Param a -> Route a
+requiredParam key (Param param) =
+    Route
+        { parse = parseRequiredParam key param.parse
+        , print = \value -> { emptyParts | queryParams = Dict.singleton key (param.print value) }
+        }
+
+
+parseRequiredParam :
+    String
+    -> (String -> Maybe a)
+    -> RouteParts
+    -> Maybe ( a, RouteParts )
+parseRequiredParam key parseFn parts =
+    case Dict.get key parts.queryParams of
+        Just rawValue ->
+            case parseFn rawValue of
+                Just value ->
+                    Just ( value, { parts | queryParams = Dict.remove key parts.queryParams } )
+
+                Nothing ->
+                    Nothing
+
+        Nothing ->
+            Nothing
+
+
+
+-- FRAGMENTS
+
+
+{-| Match or emit a URL fragment (#section).
+
+    withFragment  -- captures the fragment as Maybe String
+
+-}
+withFragment : Route (Maybe String)
+withFragment =
+    Route
+        { parse = \parts -> Just ( parts.fragment, { parts | fragment = Nothing } )
+        , print = \frag -> { emptyParts | fragment = frag }
+        }
+
+
+
+-- BUILT-IN PARAM CODECS
+
+
+{-| A parameter codec for string values. Always succeeds during parsing.
+-}
+stringParam : Param String
+stringParam =
+    Param { parse = Just, print = identity }
+
+
+{-| A parameter codec for integer values.
+-}
+intParam : Param Int
+intParam =
+    Param { parse = String.toInt, print = String.fromInt }
+
+
+{-| A parameter codec for float values.
+-}
+floatParam : Param Float
+floatParam =
+    Param { parse = String.toFloat, print = String.fromFloat }
+
+
+{-| A parameter codec for boolean values. Parses "true"/"false".
+-}
+boolParam : Param Bool
+boolParam =
+    Param { parse = parseBoolString, print = printBoolString }
+
+
+parseBoolString : String -> Maybe Bool
+parseBoolString str =
+    case str of
+        "true" ->
+            Just True
+
+        "false" ->
+            Just False
+
+        _ ->
+            Nothing
+
+
+printBoolString : Bool -> String
+printBoolString b =
+    if b then
+        "true"
+
+    else
+        "false"
+
+
+
+-- CUSTOM
+
+
+{-| Build a custom segment codec from parse/print functions.
+This is the escape hatch for domain-specific segment types.
+-}
+custom : (String -> Maybe a) -> (a -> String) -> Route a
+custom parseFn printFn =
+    Route
+        { parse = parseCustomSegment parseFn
+        , print = \value -> { emptyParts | segments = [ printFn value ] }
+        }
+
+
+parseCustomSegment :
+    (String -> Maybe a)
+    -> RouteParts
+    -> Maybe ( a, RouteParts )
+parseCustomSegment parseFn parts =
+    case parts.segments of
+        first :: rest ->
+            case parseFn first of
+                Just value ->
+                    Just ( value, { parts | segments = rest } )
+
+                Nothing ->
+                    Nothing
+
+        [] ->
+            Nothing
+
+
+
+-- HELPERS
+
+
+{-| An empty RouteParts value.
+-}
+emptyParts : RouteParts
+emptyParts =
+    { segments = []
+    , queryParams = Dict.empty
+    , fragment = Nothing
+    }
+
+
+{-| Parse a URL path string into RouteParts.
+-}
+fromUrlPath : String -> RouteParts
+fromUrlPath urlString =
+    let
+        ( pathAndQuery, frag ) =
+            splitFragment urlString
+
+        ( pathStr, queryStr ) =
+            splitQuery pathAndQuery
+    in
+    { segments = splitPath pathStr
+    , queryParams = parseQueryString queryStr
+    , fragment = frag
+    }
+
+
+splitFragment : String -> ( String, Maybe String )
+splitFragment str =
+    case String.indexes "#" str of
+        [] ->
+            ( str, Nothing )
+
+        idx :: _ ->
+            ( String.left idx str
+            , Just (String.dropLeft (idx + 1) str)
+            )
+
+
+splitQuery : String -> ( String, Maybe String )
+splitQuery str =
+    case String.indexes "?" str of
+        [] ->
+            ( str, Nothing )
+
+        idx :: _ ->
+            ( String.left idx str
+            , Just (String.dropLeft (idx + 1) str)
+            )
+
+
+splitPath : String -> List String
+splitPath pathStr =
+    pathStr
+        |> String.split "/"
+        |> List.filter (not << String.isEmpty)
+
+
+parseQueryString : Maybe String -> Dict String String
+parseQueryString maybeQs =
+    case maybeQs of
+        Nothing ->
+            Dict.empty
+
+        Just qs ->
+            qs
+                |> String.split "&"
+                |> List.filterMap parseQueryPair
+                |> Dict.fromList
+
+
+parseQueryPair : String -> Maybe ( String, String )
+parseQueryPair pair =
+    case String.indexes "=" pair of
+        [] ->
+            Nothing
+
+        idx :: _ ->
+            Just
+                ( String.left idx pair
+                , String.dropLeft (idx + 1) pair
+                )
+
+
+mergeParts : RouteParts -> RouteParts -> RouteParts
+mergeParts left right =
+    { segments = left.segments ++ right.segments
+    , queryParams = Dict.union left.queryParams right.queryParams
+    , fragment =
+        case right.fragment of
+            Just _ ->
+                right.fragment
+
+            Nothing ->
+                left.fragment
+    }
+
+
+partsToString : RouteParts -> String
+partsToString parts =
+    let
+        pathStr =
+            "/" ++ String.join "/" parts.segments
+
+        queryStr =
+            formatQueryParams parts.queryParams
+
+        fragStr =
+            formatFragment parts.fragment
+    in
+    pathStr ++ queryStr ++ fragStr
+
+
+formatQueryParams : Dict String String -> String
+formatQueryParams params =
+    let
+        pairs =
+            Dict.toList params
+    in
+    case pairs of
+        [] ->
+            ""
+
+        _ ->
+            "?" ++ String.join "&" (List.map formatPair pairs)
+
+
+formatPair : ( String, String ) -> String
+formatPair ( key, value ) =
+    key ++ "=" ++ value
+
+
+formatFragment : Maybe String -> String
+formatFragment maybeFrag =
+    case maybeFrag of
+        Just frag ->
+            "#" ++ frag
+
+        Nothing ->
+            ""

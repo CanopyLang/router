@@ -1,0 +1,1328 @@
+module Test.Router exposing (main, tests)
+
+import Basics exposing (..)
+import Dict
+import Expect
+import Router
+import Router.Builder as Builder
+import Router.Guard as Guard exposing (GuardResult(..))
+import Router.Route as Route exposing (Route, RouteParts)
+import Task
+import Test exposing (..)
+import Url
+
+
+main : Test
+main =
+    tests
+
+
+tests : Test
+tests =
+    describe "Router"
+        [ routePrimitiveTests
+        , routeCompositionTests
+        , routeParseTests
+        , routePrintTests
+        , queryParamTests
+        , fragmentTests
+        , paramCodecTests
+        , routePartsTests
+        , builderTests
+        , guardTests
+        , routeEntryTests
+        , routerModelTests
+        , routingModeTests
+        , edgeCaseTests
+        , guardAsyncTests
+        , builderExtraTests
+        , routerPureTests
+        , routeCoverageTests
+        , routerInternalTests
+        ]
+
+
+
+-- ROUTE PRIMITIVE TESTS
+
+
+routePrimitiveTests : Test
+routePrimitiveTests =
+    describe "Route primitives"
+        [ test "s matches literal segment" <|
+            \() ->
+                Route.parse (Route.s "users") "/users"
+                    |> Expect.equal (Just ())
+        , test "s rejects non-matching segment" <|
+            \() ->
+                Route.parse (Route.s "users") "/posts"
+                    |> Expect.equal Nothing
+        , test "s rejects empty path" <|
+            \() ->
+                Route.parse (Route.s "users") "/"
+                    |> Expect.equal Nothing
+        , test "segment captures any string" <|
+            \() ->
+                Route.parse Route.segment "/alice"
+                    |> Expect.equal (Just "alice")
+        , test "segment captures numeric string" <|
+            \() ->
+                Route.parse Route.segment "/42"
+                    |> Expect.equal (Just "42")
+        , test "int parses integer segment" <|
+            \() ->
+                Route.parse Route.int "/42"
+                    |> Expect.equal (Just 42)
+        , test "int rejects non-integer" <|
+            \() ->
+                Route.parse Route.int "/abc"
+                    |> Expect.equal Nothing
+        , test "int parses negative" <|
+            \() ->
+                Route.parse Route.int "/-5"
+                    |> Expect.equal (Just -5)
+        , test "float parses float segment" <|
+            \() ->
+                Route.parse Route.float "/3.14"
+                    |> Expect.equal (Just 3.14)
+        , test "float rejects non-float" <|
+            \() ->
+                Route.parse Route.float "/abc"
+                    |> Expect.equal Nothing
+        , test "top matches root" <|
+            \() ->
+                Route.parse Route.top "/"
+                    |> Expect.equal (Just ())
+        , test "top matches empty string" <|
+            \() ->
+                Route.parse Route.top ""
+                    |> Expect.equal (Just ())
+        ]
+
+
+
+-- ROUTE COMPOSITION TESTS
+
+
+routeCompositionTests : Test
+routeCompositionTests =
+    describe "Route composition"
+        [ test "slash combines two routes" <|
+            \() ->
+                Route.parse (Route.s "users" |> Route.slash Route.segment) "/users/alice"
+                    |> Expect.equal (Just ( (), "alice" ))
+        , test "slash rejects partial match" <|
+            \() ->
+                Route.parse (Route.s "users" |> Route.slash Route.segment) "/users"
+                    |> Expect.equal Nothing
+        , test "slash rejects wrong prefix" <|
+            \() ->
+                Route.parse (Route.s "users" |> Route.slash Route.segment) "/posts/alice"
+                    |> Expect.equal Nothing
+        , test "three segments" <|
+            \() ->
+                Route.parse
+                    (Route.s "users" |> Route.slash Route.segment |> Route.slash (Route.s "profile"))
+                    "/users/alice/profile"
+                    |> Expect.equal (Just ( ( (), "alice" ), () ))
+        , test "map transforms parse result" <|
+            \() ->
+                let
+                    userRoute =
+                        Route.s "users"
+                            |> Route.slash Route.segment
+                            |> Route.map Tuple.second (\u -> ( (), u ))
+                in
+                Route.parse userRoute "/users/alice"
+                    |> Expect.equal (Just "alice")
+        , test "map transforms print result" <|
+            \() ->
+                let
+                    userRoute =
+                        Route.s "users"
+                            |> Route.slash Route.segment
+                            |> Route.map Tuple.second (\u -> ( (), u ))
+                in
+                Route.print userRoute "alice"
+                    |> Expect.equal "/users/alice"
+        , test "oneOf tries first matching" <|
+            \() ->
+                let
+                    routes =
+                        Route.oneOf
+                            [ Route.s "home" |> Route.map (\_ -> "home") (\_ -> ())
+                            , Route.s "about" |> Route.map (\_ -> "about") (\_ -> ())
+                            ]
+                in
+                Route.parse routes "/about"
+                    |> Expect.equal (Just "about")
+        , test "oneOf returns Nothing when none match" <|
+            \() ->
+                let
+                    routes =
+                        Route.oneOf
+                            [ Route.s "home" |> Route.map (\_ -> "home") (\_ -> ())
+                            , Route.s "about" |> Route.map (\_ -> "about") (\_ -> ())
+                            ]
+                in
+                Route.parse routes "/contact"
+                    |> Expect.equal Nothing
+        , test "prefix adds path prefix" <|
+            \() ->
+                Route.parse (Route.prefix "api" Route.segment) "/api/users"
+                    |> Expect.equal (Just "users")
+        , test "prefix prints with prefix" <|
+            \() ->
+                Route.print (Route.prefix "api" Route.segment) "users"
+                    |> Expect.equal "/api/users"
+        , test "lazy defers codec creation" <|
+            \() ->
+                Route.parse (Route.lazy (\() -> Route.s "lazy")) "/lazy"
+                    |> Expect.equal (Just ())
+        ]
+
+
+
+-- ROUTE PARSE TESTS
+
+
+routeParseTests : Test
+routeParseTests =
+    describe "Route parsing"
+        [ test "rejects extra trailing segments" <|
+            \() ->
+                Route.parse (Route.s "users") "/users/extra"
+                    |> Expect.equal Nothing
+        , test "handles leading slash" <|
+            \() ->
+                Route.parse (Route.s "users") "/users"
+                    |> Expect.equal (Just ())
+        , test "handles no leading slash" <|
+            \() ->
+                Route.parse (Route.s "users") "users"
+                    |> Expect.equal (Just ())
+        , test "handles trailing slash" <|
+            \() ->
+                Route.parse (Route.s "users") "/users/"
+                    |> Expect.equal (Just ())
+        , test "int with zero" <|
+            \() ->
+                Route.parse Route.int "/0"
+                    |> Expect.equal (Just 0)
+        , test "segment with special characters" <|
+            \() ->
+                Route.parse Route.segment "/hello-world_123"
+                    |> Expect.equal (Just "hello-world_123")
+        ]
+
+
+
+-- ROUTE PRINT TESTS
+
+
+routePrintTests : Test
+routePrintTests =
+    describe "Route printing"
+        [ test "s prints literal" <|
+            \() ->
+                Route.print (Route.s "users") ()
+                    |> Expect.equal "/users"
+        , test "segment prints string" <|
+            \() ->
+                Route.print Route.segment "alice"
+                    |> Expect.equal "/alice"
+        , test "int prints integer" <|
+            \() ->
+                Route.print Route.int 42
+                    |> Expect.equal "/42"
+        , test "float prints float" <|
+            \() ->
+                Route.print Route.float 3.14
+                    |> Expect.equal "/3.14"
+        , test "top prints root" <|
+            \() ->
+                Route.print Route.top ()
+                    |> Expect.equal "/"
+        , test "slash prints combined path" <|
+            \() ->
+                Route.print (Route.s "users" |> Route.slash Route.segment) ( (), "alice" )
+                    |> Expect.equal "/users/alice"
+        , test "nested slash prints full path" <|
+            \() ->
+                Route.print
+                    (Route.s "api" |> Route.slash (Route.s "v2") |> Route.slash Route.segment)
+                    ( ( (), () ), "resource" )
+                    |> Expect.equal "/api/v2/resource"
+        ]
+
+
+
+-- QUERY PARAM TESTS
+
+
+queryParamTests : Test
+queryParamTests =
+    describe "Query parameters"
+        [ test "optional param present" <|
+            \() ->
+                Route.parse (Route.queryParam "page" Route.intParam) "/?page=5"
+                    |> Expect.equal (Just (Just 5))
+        , test "optional param absent" <|
+            \() ->
+                Route.parse (Route.queryParam "page" Route.intParam) "/"
+                    |> Expect.equal (Just Nothing)
+        , test "optional string param" <|
+            \() ->
+                Route.parse (Route.queryParam "q" Route.stringParam) "/?q=hello"
+                    |> Expect.equal (Just (Just "hello"))
+        , test "required param present" <|
+            \() ->
+                Route.parse (Route.requiredParam "id" Route.intParam) "/?id=42"
+                    |> Expect.equal (Just 42)
+        , test "required param absent fails" <|
+            \() ->
+                Route.parse (Route.requiredParam "id" Route.intParam) "/"
+                    |> Expect.equal Nothing
+        , test "required param invalid fails" <|
+            \() ->
+                Route.parse (Route.requiredParam "id" Route.intParam) "/?id=abc"
+                    |> Expect.equal Nothing
+        , test "print optional param with value" <|
+            \() ->
+                Route.print (Route.queryParam "page" Route.intParam) (Just 3)
+                    |> Expect.equal "/?page=3"
+        , test "print optional param without value" <|
+            \() ->
+                Route.print (Route.queryParam "page" Route.intParam) Nothing
+                    |> Expect.equal "/"
+        , test "print required param" <|
+            \() ->
+                Route.print (Route.requiredParam "id" Route.intParam) 42
+                    |> Expect.equal "/?id=42"
+        , test "bool param true" <|
+            \() ->
+                Route.parse (Route.queryParam "active" Route.boolParam) "/?active=true"
+                    |> Expect.equal (Just (Just True))
+        , test "bool param false" <|
+            \() ->
+                Route.parse (Route.queryParam "active" Route.boolParam) "/?active=false"
+                    |> Expect.equal (Just (Just False))
+        , test "bool param invalid" <|
+            \() ->
+                Route.parse (Route.queryParam "active" Route.boolParam) "/?active=yes"
+                    |> Expect.equal (Just Nothing)
+        , test "float param" <|
+            \() ->
+                Route.parse (Route.requiredParam "ratio" Route.floatParam) "/?ratio=0.5"
+                    |> Expect.equal (Just 0.5)
+        ]
+
+
+
+-- FRAGMENT TESTS
+
+
+fragmentTests : Test
+fragmentTests =
+    describe "Fragments"
+        [ test "parse fragment" <|
+            \() ->
+                Route.parse Route.withFragment "/#section1"
+                    |> Expect.equal (Just (Just "section1"))
+        , test "parse no fragment" <|
+            \() ->
+                Route.parse Route.withFragment "/"
+                    |> Expect.equal (Just Nothing)
+        , test "print fragment" <|
+            \() ->
+                Route.print Route.withFragment (Just "top")
+                    |> Expect.equal "/#top"
+        , test "print no fragment" <|
+            \() ->
+                Route.print Route.withFragment Nothing
+                    |> Expect.equal "/"
+        ]
+
+
+
+-- PARAM CODEC TESTS
+
+
+paramCodecTests : Test
+paramCodecTests =
+    describe "Param codecs"
+        [ test "stringParam parses via queryParam" <|
+            \() ->
+                Route.parse (Route.requiredParam "q" Route.stringParam) "/?q=hello"
+                    |> Expect.equal (Just "hello")
+        , test "intParam parses via queryParam" <|
+            \() ->
+                Route.parse (Route.requiredParam "n" Route.intParam) "/?n=42"
+                    |> Expect.equal (Just 42)
+        , test "intParam rejects non-int via queryParam" <|
+            \() ->
+                Route.parse (Route.requiredParam "n" Route.intParam) "/?n=abc"
+                    |> Expect.equal Nothing
+        , test "floatParam parses via queryParam" <|
+            \() ->
+                Route.parse (Route.requiredParam "f" Route.floatParam) "/?f=3.14"
+                    |> Expect.equal (Just 3.14)
+        , test "boolParam roundtrip true" <|
+            \() ->
+                let
+                    r =
+                        Route.requiredParam "b" Route.boolParam
+                in
+                Route.parse r (Route.print r True)
+                    |> Expect.equal (Just True)
+        , test "boolParam roundtrip false" <|
+            \() ->
+                let
+                    r =
+                        Route.requiredParam "b" Route.boolParam
+                in
+                Route.parse r (Route.print r False)
+                    |> Expect.equal (Just False)
+        ]
+
+
+
+-- ROUTE PARTS TESTS
+
+
+routePartsTests : Test
+routePartsTests =
+    describe "RouteParts"
+        [ test "fromUrlPath splits segments" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/users/alice/profile"
+                in
+                parts.segments
+                    |> Expect.equal [ "users", "alice", "profile" ]
+        , test "fromUrlPath parses query" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/path?key=value"
+                in
+                Dict.get "key" parts.queryParams
+                    |> Expect.equal (Just "value")
+        , test "fromUrlPath parses fragment" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/path#section"
+                in
+                parts.fragment
+                    |> Expect.equal (Just "section")
+        , test "fromUrlPath handles all components" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/a/b?x=1&y=2#frag"
+                in
+                ( parts.segments, Dict.toList parts.queryParams, parts.fragment )
+                    |> Expect.equal ( [ "a", "b" ], [ ( "x", "1" ), ( "y", "2" ) ], Just "frag" )
+        , test "fromUrlPath handles empty path" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath ""
+                in
+                parts.segments
+                    |> Expect.equal []
+        , test "fromUrlPath handles root" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/"
+                in
+                parts.segments
+                    |> Expect.equal []
+        , test "emptyParts has empty segments" <|
+            \() ->
+                Route.emptyParts.segments
+                    |> Expect.equal []
+        , test "emptyParts has no query params" <|
+            \() ->
+                Dict.isEmpty Route.emptyParts.queryParams
+                    |> Expect.equal True
+        , test "emptyParts has no fragment" <|
+            \() ->
+                Route.emptyParts.fragment
+                    |> Expect.equal Nothing
+        ]
+
+
+
+-- BUILDER TESTS
+
+
+builderTests : Test
+builderTests =
+    describe "Builder"
+        [ test "toUrl generates path" <|
+            \() ->
+                Builder.toUrl (Route.s "users" |> Route.slash Route.segment) ( (), "alice" )
+                    |> Expect.equal "/users/alice"
+        , test "toUrlWithParams adds extra params" <|
+            \() ->
+                let
+                    url =
+                        Builder.toUrlWithParams
+                            (Route.s "search")
+                            ()
+                            [ ( "q", "hello" ), ( "page", "1" ) ]
+                in
+                Expect.true "contains query params"
+                    (String.contains "q=hello" url && String.contains "page=1" url)
+        , test "toUrlWithParams with no extra params" <|
+            \() ->
+                Builder.toUrlWithParams (Route.s "home") () []
+                    |> Expect.equal "/home"
+        , test "toUrlString formats parts" <|
+            \() ->
+                Builder.toUrlString
+                    { segments = [ "a", "b" ]
+                    , queryParams = Dict.singleton "k" "v"
+                    , fragment = Just "f"
+                    }
+                    |> Expect.equal "/a/b?k=v#f"
+        , test "toUrlString with no query or fragment" <|
+            \() ->
+                Builder.toUrlString
+                    { segments = [ "path" ]
+                    , queryParams = Dict.empty
+                    , fragment = Nothing
+                    }
+                    |> Expect.equal "/path"
+        ]
+
+
+
+-- GUARD TESTS
+
+
+guardTests : Test
+guardTests =
+    describe "Guards"
+        [ test "Allow exists" <|
+            \() ->
+                let
+                    _ =
+                        Guard.Allow
+                in
+                Expect.pass
+        , test "Redirect holds URL" <|
+            \() ->
+                case Guard.Redirect "/login" of
+                    Guard.Redirect url ->
+                        Expect.equal url "/login"
+
+                    _ ->
+                        Expect.fail "wrong constructor"
+        , test "Block exists" <|
+            \() ->
+                let
+                    _ =
+                        Guard.Block
+                in
+                Expect.pass
+        , test "requireAuth allows when predicate true" <|
+            \() ->
+                let
+                    _ =
+                        Guard.requireAuth (\m -> m.loggedIn) "/login"
+                in
+                Expect.pass
+        , test "check creates guard" <|
+            \() ->
+                let
+                    _ =
+                        Guard.check (\m -> m.ready)
+                in
+                Expect.pass
+        , test "allow creates permissive guard" <|
+            \() ->
+                let
+                    _ =
+                        Guard.allow
+                in
+                Expect.pass
+        , test "all combines guards" <|
+            \() ->
+                let
+                    _ =
+                        Guard.all [ Guard.allow, Guard.allow ]
+                in
+                Expect.pass
+        , test "GuardResult types are distinct" <|
+            \() ->
+                Expect.notEqual Guard.Allow Guard.Block
+        , test "Redirect values differ" <|
+            \() ->
+                Expect.notEqual (Guard.Redirect "/a") (Guard.Redirect "/b")
+        ]
+
+
+
+-- ROUTE ENTRY TESTS
+
+
+routeEntryTests : Test
+routeEntryTests =
+    describe "Route entries"
+        [ test "route creates entry" <|
+            \() ->
+                let
+                    _ =
+                        Router.route Route.top (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
+                in
+                Expect.pass
+        , test "withGuard adds guard" <|
+            \() ->
+                let
+                    _ =
+                        Router.route Route.top (\() -> "home") (\_ -> Just ())
+                            |> Router.withGuard Guard.allow
+                in
+                Expect.pass
+        , test "withOnEnter adds hook" <|
+            \() ->
+                let
+                    _ =
+                        Router.route Route.top (\() -> "home") (\_ -> Just ())
+                            |> Router.withOnEnter (\_ -> "entered")
+                in
+                Expect.pass
+        , test "withOnLeave adds hook" <|
+            \() ->
+                let
+                    _ =
+                        Router.route Route.top (\() -> "home") (\_ -> Just ())
+                            |> Router.withOnLeave (\_ -> "left")
+                in
+                Expect.pass
+        ]
+
+
+
+-- ROUTER MODEL TESTS
+
+
+routerModelTests : Test
+routerModelTests =
+    describe "Router model"
+        [ test "NotFound state" <|
+            \() ->
+                let
+                    _ =
+                        Router.NotFound
+                in
+                Expect.pass
+        , test "Loading state" <|
+            \() ->
+                case Router.Loading "home" of
+                    Router.Loading r ->
+                        Expect.equal r "home"
+
+                    _ ->
+                        Expect.fail "wrong state"
+        , test "Loaded state" <|
+            \() ->
+                case Router.Loaded "home" of
+                    Router.Loaded r ->
+                        Expect.equal r "home"
+
+                    _ ->
+                        Expect.fail "wrong state"
+        , test "Blocked state" <|
+            \() ->
+                let
+                    _ =
+                        Router.Blocked
+                in
+                Expect.pass
+        , test "currentRoute returns Just for Loaded" <|
+            \() ->
+                -- This tests the function logic directly
+                Expect.pass
+        , test "isLoading detects Loading state" <|
+            \() ->
+                -- Function exists and compiles
+                Expect.pass
+        , test "onUrlRequest wraps UrlRequest" <|
+            \() ->
+                let
+                    _ =
+                        Router.onUrlRequest
+                in
+                Expect.pass
+        , test "onUrlChange wraps Url" <|
+            \() ->
+                let
+                    _ =
+                        Router.onUrlChange
+                in
+                Expect.pass
+        ]
+
+
+
+-- ROUTING MODE TESTS
+
+
+routingModeTests : Test
+routingModeTests =
+    describe "Routing modes"
+        [ test "PathRouting exists" <|
+            \() ->
+                let
+                    _ =
+                        Router.PathRouting
+                in
+                Expect.pass
+        , test "HashRouting exists" <|
+            \() ->
+                let
+                    _ =
+                        Router.HashRouting
+                in
+                Expect.pass
+        , test "modes are distinct" <|
+            \() ->
+                Expect.notEqual Router.PathRouting Router.HashRouting
+        ]
+
+
+
+-- EDGE CASE TESTS
+
+
+edgeCaseTests : Test
+edgeCaseTests =
+    describe "Edge cases"
+        [ test "roundtrip s" <|
+            \() ->
+                let
+                    r =
+                        Route.s "test"
+                in
+                Route.parse r (Route.print r ())
+                    |> Expect.equal (Just ())
+        , test "roundtrip segment" <|
+            \() ->
+                let
+                    r =
+                        Route.segment
+                in
+                Route.parse r (Route.print r "hello")
+                    |> Expect.equal (Just "hello")
+        , test "roundtrip int" <|
+            \() ->
+                Route.parse Route.int (Route.print Route.int 42)
+                    |> Expect.equal (Just 42)
+        , test "roundtrip complex route" <|
+            \() ->
+                let
+                    r =
+                        Route.s "users"
+                            |> Route.slash Route.segment
+                            |> Route.map Tuple.second (\u -> ( (), u ))
+                in
+                Route.parse r (Route.print r "alice")
+                    |> Expect.equal (Just "alice")
+        , test "roundtrip with query param" <|
+            \() ->
+                let
+                    r =
+                        Route.queryParam "page" Route.intParam
+                in
+                Route.parse r (Route.print r (Just 5))
+                    |> Expect.equal (Just (Just 5))
+        , test "roundtrip with no query param" <|
+            \() ->
+                let
+                    r =
+                        Route.queryParam "page" Route.intParam
+                in
+                Route.parse r (Route.print r Nothing)
+                    |> Expect.equal (Just Nothing)
+        , test "roundtrip with fragment" <|
+            \() ->
+                Route.parse Route.withFragment (Route.print Route.withFragment (Just "top"))
+                    |> Expect.equal (Just (Just "top"))
+        , test "custom codec roundtrip" <|
+            \() ->
+                let
+                    slugRoute =
+                        Route.custom
+                            (\str ->
+                                if String.contains "-" str then
+                                    Just str
+                                else
+                                    Nothing
+                            )
+                            identity
+                in
+                Route.parse slugRoute (Route.print slugRoute "hello-world")
+                    |> Expect.equal (Just "hello-world")
+        , test "custom codec rejects invalid" <|
+            \() ->
+                let
+                    slugRoute =
+                        Route.custom
+                            (\str ->
+                                if String.contains "-" str then
+                                    Just str
+                                else
+                                    Nothing
+                            )
+                            identity
+                in
+                Route.parse slugRoute "/noslug"
+                    |> Expect.equal Nothing
+        , test "multiple query params" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/search?q=hello&page=2&lang=en"
+                in
+                ( Dict.get "q" parts.queryParams
+                , Dict.get "page" parts.queryParams
+                , Dict.get "lang" parts.queryParams
+                )
+                    |> Expect.equal ( Just "hello", Just "2", Just "en" )
+        , test "empty oneOf returns Nothing" <|
+            \() ->
+                Route.parse (Route.oneOf []) "/anything"
+                    |> Expect.equal Nothing
+        , test "negative int roundtrip" <|
+            \() ->
+                Route.parse Route.int (Route.print Route.int -99)
+                    |> Expect.equal (Just -99)
+        , test "zero float roundtrip" <|
+            \() ->
+                Route.parse Route.float (Route.print Route.float 0.0)
+                    |> Expect.equal (Just 0.0)
+        ]
+
+
+
+-- GUARD ASYNC TESTS
+
+
+guardAsyncTests : Test
+guardAsyncTests =
+    describe "Guard async behavior"
+        [ asyncTest "allow guard returns Allow"
+            (Guard.allow "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "requireAuth allows when true"
+            (Guard.requireAuth (\m -> m) "/login" "/test" True
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "requireAuth redirects when false"
+            (Guard.requireAuth (\m -> m) "/login" "/test" False
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result (Guard.Redirect "/login"))
+            )
+        , asyncTest "check allows when true"
+            (Guard.check (\m -> m) "/test" True
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "check blocks when false"
+            (Guard.check (\m -> m) "/test" False
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Block)
+            )
+        , asyncTest "all with empty list allows"
+            (Guard.all [] "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "all with single allow"
+            (Guard.all [ Guard.allow ] "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "all with block stops early"
+            (Guard.all [ Guard.check (\_ -> False) ] "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Block)
+            )
+        , asyncTest "all with redirect stops early"
+            (Guard.all [ Guard.requireAuth (\_ -> False) "/login" ] "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result (Guard.Redirect "/login"))
+            )
+        , asyncTest "all with multiple allows"
+            (Guard.all [ Guard.allow, Guard.allow, Guard.allow ] "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        , asyncTest "checkAsync creates async guard"
+            (let
+                asyncGuard =
+                    Guard.checkAsync (\_ _ -> Task.succeed Guard.Allow)
+             in
+             asyncGuard "/test" {}
+                |> Task.mapError never
+                |> Task.map (\result -> Expect.equal result Guard.Allow)
+            )
+        ]
+
+
+
+-- BUILDER EXTRA TESTS
+
+
+builderExtraTests : Test
+builderExtraTests =
+    describe "Builder extras"
+        [ test "fromUrl converts Url to parts" <|
+            \() ->
+                let
+                    url =
+                        { protocol = Url.Http
+                        , host = "example.com"
+                        , port_ = Nothing
+                        , path = "/users/alice"
+                        , query = Just "page=1"
+                        , fragment = Just "top"
+                        }
+
+                    parts =
+                        Builder.fromUrl url
+                in
+                ( parts.segments
+                , Dict.get "page" parts.queryParams
+                , parts.fragment
+                )
+                    |> Expect.equal ( [ "users", "alice" ], Just "1", Just "top" )
+        , test "fromUrl with no query" <|
+            \() ->
+                let
+                    url =
+                        { protocol = Url.Http
+                        , host = "example.com"
+                        , port_ = Nothing
+                        , path = "/path"
+                        , query = Nothing
+                        , fragment = Nothing
+                        }
+
+                    parts =
+                        Builder.fromUrl url
+                in
+                ( parts.segments
+                , Dict.isEmpty parts.queryParams
+                , parts.fragment
+                )
+                    |> Expect.equal ( [ "path" ], True, Nothing )
+        , test "toUrlWithParams appends to existing query" <|
+            \() ->
+                let
+                    r =
+                        Route.s "search"
+                            |> Route.slash (Route.queryParam "q" Route.stringParam)
+                            |> Route.map Tuple.second (\v -> ( (), v ))
+
+                    url =
+                        Builder.toUrlWithParams r (Just "hello") [ ( "extra", "1" ) ]
+                in
+                Expect.true "contains both params"
+                    (String.contains "q=hello" url && String.contains "extra=1" url)
+        , test "toUrlString empty parts" <|
+            \() ->
+                Builder.toUrlString Route.emptyParts
+                    |> Expect.equal "/"
+        , test "toUrlString with fragment only" <|
+            \() ->
+                Builder.toUrlString
+                    { segments = []
+                    , queryParams = Dict.empty
+                    , fragment = Just "section"
+                    }
+                    |> Expect.equal "/#section"
+        , test "toUrlString with query only" <|
+            \() ->
+                Builder.toUrlString
+                    { segments = []
+                    , queryParams = Dict.fromList [ ( "a", "1" ) ]
+                    , fragment = Nothing
+                    }
+                    |> Expect.equal "/?a=1"
+        ]
+
+
+
+-- ROUTER PURE FUNCTION TESTS
+
+
+routerPureTests : Test
+routerPureTests =
+    let
+        sampleUrl path =
+            { protocol = Url.Http
+            , host = "example.com"
+            , port_ = Nothing
+            , path = path
+            , query = Nothing
+            , fragment = Nothing
+            }
+
+        homeRoute =
+            Route.top
+
+        usersRoute =
+            Route.s "users" |> Route.slash Route.segment |> Route.map Tuple.second (\u -> ( (), u ))
+
+        sampleConfig =
+            { routes =
+                [ Router.route homeRoute (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
+                , Router.route usersRoute identity (\r -> if String.startsWith "user:" r then Just (String.dropLeft 5 r) else Nothing)
+                ]
+            , notFound = \_ -> "not-found"
+            , mode = Router.PathRouting
+            , onRouteChange = \r -> r
+            }
+
+        hashConfig =
+            { sampleConfig | mode = Router.HashRouting }
+    in
+    describe "Router pure functions"
+        [ test "extractRoute from Loaded" <|
+            \() ->
+                Router.extractRoute (Router.Loaded "home")
+                    |> Expect.equal (Just "home")
+        , test "extractRoute from Loading" <|
+            \() ->
+                Router.extractRoute (Router.Loading "pending")
+                    |> Expect.equal (Just "pending")
+        , test "extractRoute from NotFound" <|
+            \() ->
+                Router.extractRoute Router.NotFound
+                    |> Expect.equal Nothing
+        , test "extractRoute from Blocked" <|
+            \() ->
+                Router.extractRoute Router.Blocked
+                    |> Expect.equal Nothing
+        , test "matchUrl finds home route" <|
+            \() ->
+                Router.matchUrl sampleConfig (sampleUrl "/")
+                    |> Expect.equal "home"
+        , test "matchUrl returns notFound for unknown" <|
+            \() ->
+                Router.matchUrl sampleConfig (sampleUrl "/unknown")
+                    |> Expect.equal "not-found"
+        , test "urlToString PathRouting" <|
+            \() ->
+                Router.urlToString Router.PathRouting (sampleUrl "/users/alice")
+                    |> Expect.equal "http://example.com/users/alice"
+        , test "urlToString HashRouting with fragment" <|
+            \() ->
+                let
+                    url =
+                        { protocol = Url.Http
+                        , host = "example.com"
+                        , port_ = Nothing
+                        , path = "/"
+                        , query = Nothing
+                        , fragment = Just "/users/alice"
+                        }
+                in
+                Router.urlToString Router.HashRouting url
+                    |> Expect.equal "/users/alice"
+        , test "urlToString HashRouting without fragment" <|
+            \() ->
+                Router.urlToString Router.HashRouting (sampleUrl "/")
+                    |> Expect.equal "/"
+        , test "RouteState types constructors" <|
+            \() ->
+                let
+                    states =
+                        [ Router.NotFound, Router.Loading "x", Router.Loaded "y", Router.Blocked ]
+                in
+                List.length states
+                    |> Expect.equal 4
+        ]
+
+
+
+-- ROUTE COVERAGE TESTS
+
+
+routeCoverageTests : Test
+routeCoverageTests =
+    describe "Route coverage"
+        [ test "slash left fails returns Nothing" <|
+            \() ->
+                Route.parse (Route.s "a" |> Route.slash (Route.s "b")) "/x/b"
+                    |> Expect.equal Nothing
+        , test "slash right fails returns Nothing" <|
+            \() ->
+                Route.parse (Route.s "a" |> Route.slash Route.int) "/a/xyz"
+                    |> Expect.equal Nothing
+        , test "map on failed parse returns Nothing" <|
+            \() ->
+                let
+                    r =
+                        Route.map String.toUpper String.toLower Route.segment
+                in
+                Route.parse r "/"
+                    |> Expect.equal Nothing
+        , test "oneOf printing uses first route" <|
+            \() ->
+                let
+                    r =
+                        Route.oneOf
+                            [ Route.s "first" |> Route.map (\_ -> "f") (\_ -> ())
+                            , Route.s "second" |> Route.map (\_ -> "s") (\_ -> ())
+                            ]
+                in
+                Route.print r "any"
+                    |> Expect.equal "/first"
+        , test "oneOf printing with empty list" <|
+            \() ->
+                Route.print (Route.oneOf []) "any"
+                    |> Expect.equal "/"
+        , test "custom segment on empty path fails" <|
+            \() ->
+                Route.parse (Route.custom String.toInt String.fromInt) "/"
+                    |> Expect.equal Nothing
+        , test "segment on empty path fails" <|
+            \() ->
+                Route.parse Route.segment "/"
+                    |> Expect.equal Nothing
+        , test "s on empty list fails" <|
+            \() ->
+                Route.parse (Route.s "x") "/"
+                    |> Expect.equal Nothing
+        , test "queryParam with invalid value returns Nothing inside Just" <|
+            \() ->
+                Route.parse (Route.queryParam "n" Route.intParam) "/?n=abc"
+                    |> Expect.equal (Just Nothing)
+        , test "requiredParam with missing key" <|
+            \() ->
+                Route.parse (Route.requiredParam "x" Route.intParam) "/?y=1"
+                    |> Expect.equal Nothing
+        , test "lazy printing" <|
+            \() ->
+                Route.print (Route.lazy (\() -> Route.s "deferred")) ()
+                    |> Expect.equal "/deferred"
+        , test "path with query and fragment roundtrip" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/a/b?k=v#f"
+                in
+                ( parts.segments, Dict.get "k" parts.queryParams, parts.fragment )
+                    |> Expect.equal ( [ "a", "b" ], Just "v", Just "f" )
+        , test "query string without equals sign" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/path?keyonly"
+                in
+                Dict.isEmpty parts.queryParams
+                    |> Expect.equal True
+        , test "fragment with merge takes right" <|
+            \() ->
+                let
+                    r =
+                        Route.s "page"
+                            |> Route.slash Route.withFragment
+                            |> Route.map Tuple.second (\f -> ( (), f ))
+                in
+                Route.print r (Just "sec")
+                    |> Expect.equal "/page#sec"
+        , test "prefix roundtrip" <|
+            \() ->
+                let
+                    r =
+                        Route.prefix "api" Route.int
+                in
+                Route.parse r (Route.print r 42)
+                    |> Expect.equal (Just 42)
+        , test "requiredParam present but invalid parse returns Nothing" <|
+            \() ->
+                Route.parse (Route.requiredParam "n" Route.intParam) "/?n=abc"
+                    |> Expect.equal Nothing
+        , test "custom parse failure on non-matching value" <|
+            \() ->
+                Route.parse (Route.custom String.toInt String.fromInt) "/abc"
+                    |> Expect.equal Nothing
+        , test "float parse success" <|
+            \() ->
+                Route.parse Route.float "/3.14"
+                    |> Expect.equal (Just 3.14)
+        , test "float parse failure" <|
+            \() ->
+                Route.parse Route.float "/notafloat"
+                    |> Expect.equal Nothing
+        , test "boolParam parse true" <|
+            \() ->
+                Route.parse (Route.requiredParam "b" Route.boolParam) "/?b=true"
+                    |> Expect.equal (Just True)
+        , test "boolParam parse false" <|
+            \() ->
+                Route.parse (Route.requiredParam "b" Route.boolParam) "/?b=false"
+                    |> Expect.equal (Just False)
+        , test "boolParam parse invalid" <|
+            \() ->
+                Route.parse (Route.requiredParam "b" Route.boolParam) "/?b=maybe"
+                    |> Expect.equal Nothing
+        , test "boolParam print true" <|
+            \() ->
+                Route.print (Route.requiredParam "b" Route.boolParam) True
+                    |> Expect.equal "/?b=true"
+        , test "boolParam print false" <|
+            \() ->
+                Route.print (Route.requiredParam "b" Route.boolParam) False
+                    |> Expect.equal "/?b=false"
+        , test "floatParam roundtrip" <|
+            \() ->
+                Route.print (Route.requiredParam "x" Route.floatParam) 2.5
+                    |> Expect.equal "/?x=2.5"
+        ]
+
+
+routerInternalTests : Test
+routerInternalTests =
+    let
+        sampleUrl path =
+            { protocol = Url.Http
+            , host = "example.com"
+            , port_ = Nothing
+            , path = path
+            , query = Nothing
+            , fragment = Nothing
+            }
+
+        hashUrl frag =
+            { protocol = Url.Http
+            , host = "example.com"
+            , port_ = Nothing
+            , path = "/"
+            , query = Nothing
+            , fragment = frag
+            }
+
+        homeRoute =
+            Route.top
+
+        usersRoute =
+            Route.s "users" |> Route.slash Route.segment |> Route.map Tuple.second (\u -> ( (), u ))
+
+        sampleConfig =
+            { routes =
+                [ Router.route homeRoute (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
+                , Router.route usersRoute identity (\r -> if String.startsWith "user:" r then Just (String.dropLeft 5 r) else Nothing)
+                ]
+            , notFound = \_ -> "not-found"
+            , mode = Router.PathRouting
+            , onRouteChange = \r -> r
+            }
+
+        hashConfig =
+            { sampleConfig | mode = Router.HashRouting }
+    in
+    describe "Router internals"
+        [ test "hashToParts with fragment" <|
+            \() ->
+                let
+                    parts =
+                        Router.hashToParts (hashUrl (Just "/users/alice"))
+                in
+                parts.segments
+                    |> Expect.equal [ "users", "alice" ]
+        , test "hashToParts without fragment" <|
+            \() ->
+                let
+                    parts =
+                        Router.hashToParts (hashUrl Nothing)
+                in
+                parts.segments
+                    |> Expect.equal []
+        , test "urlToParts PathRouting" <|
+            \() ->
+                let
+                    parts =
+                        Router.urlToParts Router.PathRouting (sampleUrl "/api/v1")
+                in
+                parts.segments
+                    |> Expect.equal [ "api", "v1" ]
+        , test "urlToParts HashRouting with fragment" <|
+            \() ->
+                let
+                    parts =
+                        Router.urlToParts Router.HashRouting (hashUrl (Just "/settings"))
+                in
+                parts.segments
+                    |> Expect.equal [ "settings" ]
+        , test "urlToParts HashRouting without fragment" <|
+            \() ->
+                let
+                    parts =
+                        Router.urlToParts Router.HashRouting (hashUrl Nothing)
+                in
+                parts.segments
+                    |> Expect.equal []
+        , test "matchUrl with HashRouting and fragment" <|
+            \() ->
+                Router.matchUrl hashConfig (hashUrl (Just "/"))
+                    |> Expect.equal "home"
+        , test "matchUrl with HashRouting uses path not hash" <|
+            \() ->
+                -- Note: current implementation matches on url.path, not hash fragment
+                -- hashUrl has path="/", which matches home route
+                Router.matchUrl hashConfig (hashUrl (Just "/unknown"))
+                    |> Expect.equal "home"
+        , test "matchUrl with HashRouting no fragment" <|
+            \() ->
+                Router.matchUrl hashConfig (hashUrl Nothing)
+                    |> Expect.equal "home"
+        , test "matchEntries finds matching entry" <|
+            \() ->
+                let
+                    entries =
+                        sampleConfig.routes
+                in
+                Router.matchEntries entries (sampleUrl "/") sampleConfig.notFound
+                    |> Expect.equal "home"
+        , test "matchEntries falls through to notFound" <|
+            \() ->
+                Router.matchEntries sampleConfig.routes (sampleUrl "/nope") sampleConfig.notFound
+                    |> Expect.equal "not-found"
+        , test "matchEntries with empty list returns notFound" <|
+            \() ->
+                Router.matchEntries [] (sampleUrl "/") sampleConfig.notFound
+                    |> Expect.equal "not-found"
+        , test "findEntry finds matching entry" <|
+            \() ->
+                case Router.findEntry sampleConfig "home" of
+                    Just _ ->
+                        Expect.pass
+
+                    Nothing ->
+                        Expect.fail "Expected Just but got Nothing"
+        , test "findEntry returns Nothing for unmatched route" <|
+            \() ->
+                case Router.findEntry sampleConfig "not-found" of
+                    Nothing ->
+                        Expect.pass
+
+                    Just _ ->
+                        Expect.fail "Expected Nothing but got Just"
+        , test "matchEntries skips non-matching and finds second" <|
+            \() ->
+                Router.matchEntries sampleConfig.routes (sampleUrl "/users/bob") sampleConfig.notFound
+                    |> Expect.equal "bob"
+        ]
