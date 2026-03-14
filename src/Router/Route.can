@@ -66,6 +66,7 @@ Inspired by PureScript's routing-duplex, adapted for Canopy's type system.
 
 
 import Dict exposing (Dict)
+import Url
 
 
 
@@ -339,7 +340,13 @@ printOneOf routes value =
             emptyParts
 
         (Route codec) :: rest ->
-            codec.print value
+            let
+                result = codec.print value
+            in
+            if result == emptyParts then
+                printOneOf rest value
+            else
+                result
 
 
 {-| Nest a route under a prefix. Sugar for `s prefix |> slash inner`.
@@ -348,7 +355,12 @@ prefix : String -> Route a -> Route a
 prefix pfx inner =
     s pfx
         |> slash inner
-        |> map Tuple.second (\a -> ( (), a ))
+        |> map Tuple.second prefixPrintAdapter
+
+
+prefixPrintAdapter : a -> ( (), a )
+prefixPrintAdapter a =
+    ( (), a )
 
 
 {-| Make a route codec that can handle recursive definitions.
@@ -682,7 +694,7 @@ formatQueryParams params =
 
 formatPair : ( String, String ) -> String
 formatPair ( key, value ) =
-    key ++ "=" ++ value
+    Url.percentEncode key ++ "=" ++ Url.percentEncode value
 
 
 formatFragment : Maybe String -> String

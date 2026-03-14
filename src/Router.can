@@ -26,6 +26,30 @@ module Router exposing
     , urlToParts
     , findEntry
     , matchEntries
+    , isSafeUrl
+    , stateRoute
+    , stateIsLoading
+    , resolveGuardModel
+    , applyUrlChange
+    , classifyExternal
+    , ExternalAction(..)
+    , generateEnterCmd
+    , resolveGuardCmd
+    , runGuardsForEntry
+    , hasGuards
+    , hasOnEnter
+    , hasOnLeave
+    , routeCount
+    , printRoute
+    , initState
+    , matchesRoute
+    , linkHref
+    , LeaveAction(..)
+    , computeLeaveAction
+    , GuardAction(..)
+    , computeGuardAction
+    , matchParts
+    , testKey
     )
 
 
@@ -64,11 +88,12 @@ and TEA integration. Use with `Browser.application`.
 
 import Browser
 import Browser.Navigation as Nav
+foreign import javascript "external/router.js" as RouterFFI
 import Dict
 import Html exposing (Html)
 import Html.Attributes
 import Router.Builder as Builder
-import Router.Guard exposing (Guard, GuardResult(..))
+import Router.Guard as Guard exposing (Guard, GuardResult(..))
 import Router.Route as Route exposing (Route, RouteParts)
 import Task exposing (Task)
 import Url exposing (Url)
@@ -233,11 +258,8 @@ init config url key =
             , pending = Nothing
             }
 
-        entry =
-            findEntry config matchedRoute
-
         cmd =
-            runGuardsForEntry entry (urlToString config.mode url) matchedRoute
+            resolveGuardCmd matchedRoute Allow
     in
     ( model, cmd )
 
@@ -263,23 +285,23 @@ update config msg model appModel =
 handleUrlChanged : Config route model msg -> Url -> Model route -> model -> ( Model route, Cmd (Msg route msg) )
 handleUrlChanged config url model appModel =
     let
-        matchedRoute =
-            matchUrl config url
+        stateChange =
+            applyUrlChange config model.current url
 
         leaveCmd =
             generateLeaveCmd config model
 
         entry =
-            findEntry config matchedRoute
+            findEntry config (matchUrl config url)
 
         guardCmd =
-            runGuardsForEntry entry (urlToString config.mode url) matchedRoute
+            runGuardsForEntry entry (urlToString config.mode url) (matchUrl config url) appModel
 
         newModel =
             { model
-                | current = Loading matchedRoute
-                , previous = extractRoute model.current
-                , pending = Just matchedRoute
+                | current = stateChange.current
+                , previous = stateChange.previous
+                , pending = stateChange.pending
             }
     in
     ( newModel, Cmd.batch [ leaveCmd, guardCmd ] )
@@ -292,11 +314,34 @@ handleUrlRequested config request model =
             ( model, Nav.pushUrl model.key (urlToString config.mode url) )
 
         Browser.External href ->
-            ( model, Nav.load href )
+            case classifyExternal href of
+                Load safeHref ->
+                    ( model, Nav.load safeHref )
+
+                Ignore ->
+                    ( model, Cmd.none )
 
 
 handleGuardResolved : Config route model msg -> route -> GuardResult -> Model route -> ( Model route, Cmd (Msg route msg) )
 handleGuardResolved config routeVal result model =
+    let
+        modelUpdate =
+            resolveGuardModel result routeVal
+
+        newModel =
+            { model
+                | current = modelUpdate.current
+                , pending = modelUpdate.pending
+            }
+
+        cmd =
+            guardResultCmd config routeVal result model
+    in
+    ( newModel, cmd )
+
+
+guardResultCmd : Config route model msg -> route -> GuardResult -> Model route -> Cmd (Msg route msg)
+guardResultCmd config routeVal result model =
     case result of
         Allow ->
             let
@@ -310,19 +355,13 @@ handleGuardResolved config routeVal result model =
                     Task.succeed (config.onRouteChange routeVal)
                         |> Task.perform UserMsg
             in
-            ( { model | current = Loaded routeVal, pending = Nothing }
-            , Cmd.batch [ enterCmd, changeCmd ]
-            )
+            Cmd.batch [ enterCmd, changeCmd ]
 
         Redirect url ->
-            ( { model | current = Blocked, pending = Nothing }
-            , Nav.pushUrl model.key url
-            )
+            Nav.pushUrl model.key url
 
         Block ->
-            ( { model | current = Blocked, pending = Nothing }
-            , Cmd.none
-            )
+            Cmd.none
 
 
 {-| Subscriptions the router needs (currently none, reserved for future use).
@@ -372,24 +411,14 @@ onUrlChange =
 -}
 currentRoute : Model route -> Maybe route
 currentRoute model =
-    case model.current of
-        Loaded r ->
-            Just r
-
-        _ ->
-            Nothing
+    stateRoute model.current
 
 
 {-| Check if the router is currently loading a route.
 -}
 isLoading : Model route -> Bool
 isLoading model =
-    case model.current of
-        Loading _ ->
-            True
-
-        _ ->
-            False
+    stateIsLoading model.current
 
 
 
@@ -413,6 +442,171 @@ link config codec value attrs children =
                     Html.Attributes.href ("#" ++ url)
     in
     Html.a (hrefAttr :: attrs) children
+
+
+
+-- PURE HELPERS (testable without Nav.Key)
+
+
+{-| The action to take for an external URL. Used by handleUrlRequested
+to separate the decision from the side effect.
+-}
+type ExternalAction
+    = Load String
+    | Ignore
+
+
+{-| Extract the current route from a RouteState, if it is in the Loaded state.
+Unlike currentRoute, this operates on RouteState directly and does not
+require a Model (which contains Nav.Key).
+-}
+stateRoute : RouteState route -> Maybe route
+stateRoute state =
+    case state of
+        Loaded r ->
+            Just r
+
+        _ ->
+            Nothing
+
+
+{-| Check whether a RouteState is in the Loading state.
+Unlike isLoading, this operates on RouteState directly and does not
+require a Model (which contains Nav.Key).
+-}
+stateIsLoading : RouteState route -> Bool
+stateIsLoading state =
+    case state of
+        Loading _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Compute the pure model update that results from a guard resolution,
+without producing any Cmd. Returns the updated RouteState and pending flag.
+
+This extracts the decision logic from handleGuardResolved so it can be
+tested without a Nav.Key.
+-}
+resolveGuardModel : GuardResult -> route -> { current : RouteState route, pending : Maybe route }
+resolveGuardModel result routeVal =
+    case result of
+        Allow ->
+            { current = Loaded routeVal, pending = Nothing }
+
+        Redirect _ ->
+            { current = Blocked, pending = Nothing }
+
+        Block ->
+            { current = Blocked, pending = Nothing }
+
+
+{-| Compute the pure model-state changes for a URL change.
+Returns the new current state, previous route, and pending route.
+-}
+applyUrlChange : Config route model msg -> RouteState route -> Url -> { current : RouteState route, previous : Maybe route, pending : Maybe route }
+applyUrlChange config currentState url =
+    let
+        matchedRoute =
+            matchUrl config url
+    in
+    { current = Loading matchedRoute
+    , previous = extractRoute currentState
+    , pending = Just matchedRoute
+    }
+
+
+{-| Compute the initial route state from a URL, without requiring Nav.Key.
+Returns the initial RouteState and matched route.
+-}
+initState : Config route model msg -> Url -> { current : RouteState route, previous : Maybe route, pending : Maybe route }
+initState config url =
+    let
+        matchedRoute =
+            matchUrl config url
+    in
+    { current = Loading matchedRoute
+    , previous = Nothing
+    , pending = Nothing
+    }
+
+
+{-| Check whether a route entry can print a given route value.
+Returns True if the entry's print function produces a URL for this route.
+-}
+matchesRoute : RouteEntry route model msg -> route -> Bool
+matchesRoute (RouteEntry entry) routeVal =
+    case entry.print routeVal of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+{-| Check whether a route entry has any guards attached.
+-}
+hasGuards : RouteEntry route model msg -> Bool
+hasGuards (RouteEntry entry) =
+    not (List.isEmpty entry.guards)
+
+
+{-| Check whether a route entry has an onEnter hook.
+-}
+hasOnEnter : RouteEntry route model msg -> Bool
+hasOnEnter (RouteEntry entry) =
+    case entry.onEnter of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+{-| Check whether a route entry has an onLeave hook.
+-}
+hasOnLeave : RouteEntry route model msg -> Bool
+hasOnLeave (RouteEntry entry) =
+    case entry.onLeave of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+{-| Count the number of route entries in a config.
+-}
+routeCount : Config route model msg -> Int
+routeCount config =
+    List.length config.routes
+
+
+{-| Try to print a route value using the config's route entries.
+Returns Nothing if no entry can print the value.
+-}
+printRoute : Config route model msg -> route -> Maybe String
+printRoute config routeVal =
+    case findEntry config routeVal of
+        Just (RouteEntry entry) ->
+            entry.print routeVal
+
+        Nothing ->
+            Nothing
+
+
+{-| Classify an external URL as safe to load or unsafe to ignore.
+Separates the decision from the Nav.load side effect so it can be tested.
+-}
+classifyExternal : String -> ExternalAction
+classifyExternal href =
+    if isSafeUrl href then
+        Load href
+
+    else
+        Ignore
 
 
 
@@ -488,8 +682,8 @@ findMatchingEntry entries routeVal =
                     findMatchingEntry rest routeVal
 
 
-runGuardsForEntry : Maybe (RouteEntry route model msg) -> String -> route -> Cmd (Msg route msg)
-runGuardsForEntry maybeEntry url routeVal =
+runGuardsForEntry : Maybe (RouteEntry route model msg) -> String -> route -> model -> Cmd (Msg route msg)
+runGuardsForEntry maybeEntry url routeVal appModel =
     case maybeEntry of
         Nothing ->
             resolveGuardCmd routeVal Allow
@@ -499,8 +693,9 @@ runGuardsForEntry maybeEntry url routeVal =
                 [] ->
                     resolveGuardCmd routeVal Allow
 
-                _ ->
-                    Cmd.none
+                guards ->
+                    Guard.all guards url appModel
+                        |> Task.perform (\result -> GuardResolved routeVal result)
 
 
 resolveGuardCmd : route -> GuardResult -> Cmd (Msg route msg)
@@ -576,3 +771,130 @@ urlToString mode url =
 
                 Nothing ->
                     "/"
+
+
+{-| Check whether a URL string is safe to navigate to.
+
+Allowlists `http://`, `https://`, `mailto:`, `tel:`, relative paths
+(starting with `/`), and protocol-relative URLs (`//`).
+Rejects dangerous schemes like `javascript:`, `data:`, `vbscript:`,
+and any unknown protocols. Handles case-insensitive matching and
+leading whitespace stripping.
+
+-}
+isSafeUrl : String -> Bool
+isSafeUrl url =
+    let
+        trimmed =
+            String.trim url
+
+        lower =
+            String.toLower trimmed
+    in
+    if String.isEmpty trimmed then
+        False
+
+    else if String.startsWith "/" trimmed then
+        -- Relative paths and protocol-relative URLs are safe
+        True
+
+    else if String.startsWith "http://" lower then
+        True
+
+    else if String.startsWith "https://" lower then
+        True
+
+    else if String.startsWith "mailto:" lower then
+        True
+
+    else if String.startsWith "tel:" lower then
+        True
+
+    else if not (String.contains ":" lower) then
+        -- No protocol at all — treat as relative path
+        True
+
+    else
+        -- Unknown protocol — reject
+        False
+
+
+{-| A no-op navigation key for unit testing. Uses a stub callback that does
+nothing when navigation functions are called. Only use in tests -- never in
+production code.
+-}
+testKey : Nav.Key
+testKey =
+    RouterFFI.testKey
+
+
+{-| Compute the href attribute value for a route link, given the routing mode
+and the printed route URL. PathRouting uses the URL as-is; HashRouting
+prepends a "#".
+-}
+linkHref : RoutingMode -> String -> String
+linkHref mode url =
+    case mode of
+        PathRouting ->
+            url
+
+        HashRouting ->
+            "#" ++ url
+
+
+{-| Represents whether a leave hook should fire and with what route value.
+-}
+type LeaveAction route
+    = FireLeave route
+    | NoLeave
+
+
+{-| Compute the pure leave-action decision from the current route state and
+the config. Returns FireLeave with the route value if the current state is
+Loaded and the matching entry has an onLeave hook; otherwise returns NoLeave.
+-}
+computeLeaveAction : Config route model msg -> RouteState route -> LeaveAction route
+computeLeaveAction config currentState =
+    case currentState of
+        Loaded routeVal ->
+            let
+                entry =
+                    findEntry config routeVal
+            in
+            case entry of
+                Just (RouteEntry e) ->
+                    case e.onLeave of
+                        Just _ ->
+                            FireLeave routeVal
+
+                        Nothing ->
+                            NoLeave
+
+                Nothing ->
+                    NoLeave
+
+        _ ->
+            NoLeave
+
+
+{-| Represents the action the router takes after a guard resolves.
+-}
+type GuardAction route
+    = EnterRoute route
+    | RedirectTo String
+    | BlockNavigation
+
+
+{-| Compute the pure guard-action decision from a GuardResult and route value.
+-}
+computeGuardAction : GuardResult -> route -> GuardAction route
+computeGuardAction result routeVal =
+    case result of
+        Allow ->
+            EnterRoute routeVal
+
+        Redirect url ->
+            RedirectTo url
+
+        Block ->
+            BlockNavigation

@@ -1,6 +1,7 @@
 module Test.Router exposing (main, tests)
 
 import Basics exposing (..)
+import Browser
 import Dict
 import Expect
 import Router
@@ -15,6 +16,24 @@ import Url
 main : Test
 main =
     tests
+
+
+homeFromRoute : String -> Maybe ()
+homeFromRoute r =
+    if r == "home" then
+        Just ()
+
+    else
+        Nothing
+
+
+userFromRoute : String -> Maybe String
+userFromRoute r =
+    if r == "home" || r == "not-found" then
+        Nothing
+
+    else
+        Just r
 
 
 tests : Test
@@ -39,6 +58,30 @@ tests =
         , routerPureTests
         , routeCoverageTests
         , routerInternalTests
+        , urlSafetyTests
+        , oneOfPrintFallbackTests
+        , routeCodecExtraTests
+        , stateRouteTests
+        , stateIsLoadingTests
+        , resolveGuardModelTests
+        , applyUrlChangeTests
+        , classifyExternalTests
+        , constructorTests
+        , cmdGenerationTests
+        , routeEntryQueryTests
+        , printRouteTests
+        , helperCoverageTests
+        , initStateTests
+        , matchesRouteTests
+        , linkHrefTests
+        , leaveActionTests
+        , guardActionTests
+        , matchPartsTests
+        , paramConstructorTests
+        , applyUrlChangeBlockedTests
+        , routeConstructorTests
+        , mergePartsTests
+        , navKeyTests
         ]
 
 
@@ -578,14 +621,14 @@ routeEntryTests =
             \() ->
                 let
                     _ =
-                        Router.route Route.top (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
+                        Router.route Route.top (\() -> "home") homeFromRoute
                 in
                 Expect.pass
         , test "withGuard adds guard" <|
             \() ->
                 let
                     _ =
-                        Router.route Route.top (\() -> "home") (\_ -> Just ())
+                        Router.route Route.top (\() -> "home") homeFromRoute
                             |> Router.withGuard Guard.allow
                 in
                 Expect.pass
@@ -593,16 +636,16 @@ routeEntryTests =
             \() ->
                 let
                     _ =
-                        Router.route Route.top (\() -> "home") (\_ -> Just ())
-                            |> Router.withOnEnter (\_ -> "entered")
+                        Router.route Route.top (\() -> "home") homeFromRoute
+                            |> Router.withOnEnter identity
                 in
                 Expect.pass
         , test "withOnLeave adds hook" <|
             \() ->
                 let
                     _ =
-                        Router.route Route.top (\() -> "home") (\_ -> Just ())
-                            |> Router.withOnLeave (\_ -> "left")
+                        Router.route Route.top (\() -> "home") homeFromRoute
+                            |> Router.withOnLeave identity
                 in
                 Expect.pass
         ]
@@ -963,40 +1006,83 @@ builderExtraTests =
 
 
 
+-- SHARED TEST HELPERS
+
+
+sampleUrl : String -> Url.Url
+sampleUrl path =
+    { protocol = Url.Http
+    , host = "example.com"
+    , port_ = Nothing
+    , path = path
+    , query = Nothing
+    , fragment = Nothing
+    }
+
+
+hashUrl : Maybe String -> Url.Url
+hashUrl frag =
+    { protocol = Url.Http
+    , host = "example.com"
+    , port_ = Nothing
+    , path = "/"
+    , query = Nothing
+    , fragment = frag
+    }
+
+
+testHomeRoute : Route ()
+testHomeRoute =
+    Route.top
+
+
+testUsersRoute : () -> Route String
+testUsersRoute () =
+    Route.s "users" |> Route.slash Route.segment |> Route.map Tuple.second wrapUser
+
+
+wrapUser : String -> ( (), String )
+wrapUser u =
+    ( (), u )
+
+
+toHome : () -> String
+toHome () =
+    "home"
+
+
+notFoundHandler : Url.Url -> String
+notFoundHandler _ =
+    "not-found"
+
+
+testConfig : () -> Router.Config String {} String
+testConfig () =
+    { routes =
+        [ Router.route testHomeRoute toHome homeFromRoute
+        , Router.route (testUsersRoute ()) identity userFromRoute
+        ]
+    , notFound = notFoundHandler
+    , mode = Router.PathRouting
+    , onRouteChange = identity
+    }
+
+
+testHashConfig : () -> Router.Config String {} String
+testHashConfig () =
+    let
+        config =
+            testConfig ()
+    in
+    { config | mode = Router.HashRouting }
+
+
+
 -- ROUTER PURE FUNCTION TESTS
 
 
 routerPureTests : Test
 routerPureTests =
-    let
-        sampleUrl path =
-            { protocol = Url.Http
-            , host = "example.com"
-            , port_ = Nothing
-            , path = path
-            , query = Nothing
-            , fragment = Nothing
-            }
-
-        homeRoute =
-            Route.top
-
-        usersRoute =
-            Route.s "users" |> Route.slash Route.segment |> Route.map Tuple.second (\u -> ( (), u ))
-
-        sampleConfig =
-            { routes =
-                [ Router.route homeRoute (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
-                , Router.route usersRoute identity (\r -> if String.startsWith "user:" r then Just (String.dropLeft 5 r) else Nothing)
-                ]
-            , notFound = \_ -> "not-found"
-            , mode = Router.PathRouting
-            , onRouteChange = \r -> r
-            }
-
-        hashConfig =
-            { sampleConfig | mode = Router.HashRouting }
-    in
     describe "Router pure functions"
         [ test "extractRoute from Loaded" <|
             \() ->
@@ -1016,11 +1102,11 @@ routerPureTests =
                     |> Expect.equal Nothing
         , test "matchUrl finds home route" <|
             \() ->
-                Router.matchUrl sampleConfig (sampleUrl "/")
+                Router.matchUrl (testConfig ()) (sampleUrl "/")
                     |> Expect.equal "home"
         , test "matchUrl returns notFound for unknown" <|
             \() ->
-                Router.matchUrl sampleConfig (sampleUrl "/unknown")
+                Router.matchUrl (testConfig ()) (sampleUrl "/unknown")
                     |> Expect.equal "not-found"
         , test "urlToString PathRouting" <|
             \() ->
@@ -1196,44 +1282,6 @@ routeCoverageTests =
 
 routerInternalTests : Test
 routerInternalTests =
-    let
-        sampleUrl path =
-            { protocol = Url.Http
-            , host = "example.com"
-            , port_ = Nothing
-            , path = path
-            , query = Nothing
-            , fragment = Nothing
-            }
-
-        hashUrl frag =
-            { protocol = Url.Http
-            , host = "example.com"
-            , port_ = Nothing
-            , path = "/"
-            , query = Nothing
-            , fragment = frag
-            }
-
-        homeRoute =
-            Route.top
-
-        usersRoute =
-            Route.s "users" |> Route.slash Route.segment |> Route.map Tuple.second (\u -> ( (), u ))
-
-        sampleConfig =
-            { routes =
-                [ Router.route homeRoute (\() -> "home") (\r -> if r == "home" then Just () else Nothing)
-                , Router.route usersRoute identity (\r -> if String.startsWith "user:" r then Just (String.dropLeft 5 r) else Nothing)
-                ]
-            , notFound = \_ -> "not-found"
-            , mode = Router.PathRouting
-            , onRouteChange = \r -> r
-            }
-
-        hashConfig =
-            { sampleConfig | mode = Router.HashRouting }
-    in
     describe "Router internals"
         [ test "hashToParts with fragment" <|
             \() ->
@@ -1277,37 +1325,33 @@ routerInternalTests =
                     |> Expect.equal []
         , test "matchUrl with HashRouting and fragment" <|
             \() ->
-                Router.matchUrl hashConfig (hashUrl (Just "/"))
+                Router.matchUrl (testHashConfig ()) (hashUrl (Just "/"))
                     |> Expect.equal "home"
         , test "matchUrl with HashRouting uses path not hash" <|
             \() ->
                 -- Note: current implementation matches on url.path, not hash fragment
                 -- hashUrl has path="/", which matches home route
-                Router.matchUrl hashConfig (hashUrl (Just "/unknown"))
+                Router.matchUrl (testHashConfig ()) (hashUrl (Just "/unknown"))
                     |> Expect.equal "home"
         , test "matchUrl with HashRouting no fragment" <|
             \() ->
-                Router.matchUrl hashConfig (hashUrl Nothing)
+                Router.matchUrl (testHashConfig ()) (hashUrl Nothing)
                     |> Expect.equal "home"
         , test "matchEntries finds matching entry" <|
             \() ->
-                let
-                    entries =
-                        sampleConfig.routes
-                in
-                Router.matchEntries entries (sampleUrl "/") sampleConfig.notFound
+                Router.matchEntries (testConfig ()).routes (sampleUrl "/") (testConfig ()).notFound
                     |> Expect.equal "home"
         , test "matchEntries falls through to notFound" <|
             \() ->
-                Router.matchEntries sampleConfig.routes (sampleUrl "/nope") sampleConfig.notFound
+                Router.matchEntries (testConfig ()).routes (sampleUrl "/nope") (testConfig ()).notFound
                     |> Expect.equal "not-found"
         , test "matchEntries with empty list returns notFound" <|
             \() ->
-                Router.matchEntries [] (sampleUrl "/") sampleConfig.notFound
+                Router.matchEntries [] (sampleUrl "/") (testConfig ()).notFound
                     |> Expect.equal "not-found"
         , test "findEntry finds matching entry" <|
             \() ->
-                case Router.findEntry sampleConfig "home" of
+                case Router.findEntry (testConfig ()) "home" of
                     Just _ ->
                         Expect.pass
 
@@ -1315,7 +1359,7 @@ routerInternalTests =
                         Expect.fail "Expected Just but got Nothing"
         , test "findEntry returns Nothing for unmatched route" <|
             \() ->
-                case Router.findEntry sampleConfig "not-found" of
+                case Router.findEntry (testConfig ()) "not-found" of
                     Nothing ->
                         Expect.pass
 
@@ -1323,6 +1367,1078 @@ routerInternalTests =
                         Expect.fail "Expected Nothing but got Just"
         , test "matchEntries skips non-matching and finds second" <|
             \() ->
-                Router.matchEntries sampleConfig.routes (sampleUrl "/users/bob") sampleConfig.notFound
+                Router.matchEntries (testConfig ()).routes (sampleUrl "/users/bob") (testConfig ()).notFound
                     |> Expect.equal "bob"
+        , test "findEntry finds user route entry" <|
+            \() ->
+                case Router.findEntry (testConfig ()) "bob" of
+                    Just _ ->
+                        Expect.pass
+
+                    Nothing ->
+                        Expect.fail "Expected Just for user route but got Nothing"
+        ]
+
+
+urlSafetyTests : Test
+urlSafetyTests =
+    describe "isSafeUrl"
+        [ test "allows https URLs" <|
+            \() ->
+                Router.isSafeUrl "https://example.com"
+                    |> Expect.equal True
+        , test "allows http URLs" <|
+            \() ->
+                Router.isSafeUrl "http://example.com"
+                    |> Expect.equal True
+        , test "allows mailto URLs" <|
+            \() ->
+                Router.isSafeUrl "mailto:user@example.com"
+                    |> Expect.equal True
+        , test "allows tel URLs" <|
+            \() ->
+                Router.isSafeUrl "tel:+1234567890"
+                    |> Expect.equal True
+        , test "allows relative paths" <|
+            \() ->
+                Router.isSafeUrl "/about"
+                    |> Expect.equal True
+        , test "allows protocol-relative URLs" <|
+            \() ->
+                Router.isSafeUrl "//cdn.example.com/script.js"
+                    |> Expect.equal True
+        , test "allows bare paths without protocol" <|
+            \() ->
+                Router.isSafeUrl "about"
+                    |> Expect.equal True
+        , test "rejects javascript: protocol" <|
+            \() ->
+                Router.isSafeUrl "javascript:alert(1)"
+                    |> Expect.equal False
+        , test "rejects JAVASCRIPT: (case insensitive)" <|
+            \() ->
+                Router.isSafeUrl "JAVASCRIPT:alert(1)"
+                    |> Expect.equal False
+        , test "rejects JaVaScRiPt: (mixed case)" <|
+            \() ->
+                Router.isSafeUrl "JaVaScRiPt:alert(1)"
+                    |> Expect.equal False
+        , test "rejects javascript: with leading whitespace" <|
+            \() ->
+                Router.isSafeUrl "  javascript:alert(1)"
+                    |> Expect.equal False
+        , test "rejects data: URLs" <|
+            \() ->
+                Router.isSafeUrl "data:text/html,<script>alert(1)</script>"
+                    |> Expect.equal False
+        , test "rejects vbscript: URLs" <|
+            \() ->
+                Router.isSafeUrl "vbscript:MsgBox(1)"
+                    |> Expect.equal False
+        , test "rejects empty string" <|
+            \() ->
+                Router.isSafeUrl ""
+                    |> Expect.equal False
+        , test "rejects whitespace-only string" <|
+            \() ->
+                Router.isSafeUrl "   "
+                    |> Expect.equal False
+        , test "allows HTTPS in uppercase" <|
+            \() ->
+                Router.isSafeUrl "HTTPS://EXAMPLE.COM"
+                    |> Expect.equal True
+        , test "rejects unknown protocol" <|
+            \() ->
+                Router.isSafeUrl "ftp://files.example.com"
+                    |> Expect.equal False
+        ]
+
+
+oneOfPrintFallbackTests : Test
+oneOfPrintFallbackTests =
+    describe "oneOf print fallback"
+        [ test "oneOf skips route that prints emptyParts and uses next" <|
+            \() ->
+                let
+                    r =
+                        Route.oneOf
+                            [ Route.map (\_ -> "home") (\_ -> ()) Route.top
+                            , Route.s "about" |> Route.map (\_ -> "about") (\_ -> ())
+                            ]
+                in
+                Route.print r "about"
+                    |> Expect.equal "/about"
+        , test "oneOf parse uses first matching route" <|
+            \() ->
+                let
+                    r =
+                        Route.oneOf
+                            [ Route.map (\_ -> "home") (\_ -> ()) Route.top
+                            , Route.s "about" |> Route.map (\_ -> "about") (\_ -> ())
+                            ]
+                in
+                Route.parse r "/"
+                    |> Expect.equal (Just "home")
+        , test "oneOf parse falls through to second route" <|
+            \() ->
+                let
+                    r =
+                        Route.oneOf
+                            [ Route.s "first" |> Route.map (\_ -> "first") (\_ -> ())
+                            , Route.s "second" |> Route.map (\_ -> "second") (\_ -> ())
+                            ]
+                in
+                Route.parse r "/second"
+                    |> Expect.equal (Just "second")
+        ]
+
+
+routeCodecExtraTests : Test
+routeCodecExtraTests =
+    describe "Route codec extra coverage"
+        [ test "prefix with nested prefix" <|
+            \() ->
+                let
+                    r =
+                        Route.prefix "api" (Route.prefix "v1" Route.int)
+                in
+                Route.parse r "/api/v1/42"
+                    |> Expect.equal (Just 42)
+        , test "prefix print with nested prefix" <|
+            \() ->
+                let
+                    r =
+                        Route.prefix "api" (Route.prefix "v1" Route.int)
+                in
+                Route.print r 42
+                    |> Expect.equal "/api/v1/42"
+        , test "prefix rejects wrong prefix" <|
+            \() ->
+                Route.parse (Route.prefix "api" Route.int) "/web/42"
+                    |> Expect.equal Nothing
+        , test "slash with query param and segment" <|
+            \() ->
+                let
+                    r =
+                        Route.s "items"
+                            |> Route.slash Route.int
+                            |> Route.slash (Route.queryParam "view" Route.stringParam)
+                in
+                Route.parse r "/items/5?view=detail"
+                    |> Expect.equal (Just ( ( (), 5 ), Just "detail" ))
+        , test "map roundtrip with identity functions" <|
+            \() ->
+                let
+                    r =
+                        Route.map identity identity Route.segment
+                in
+                Route.parse r (Route.print r "test")
+                    |> Expect.equal (Just "test")
+        , test "lazy parse on deferred route" <|
+            \() ->
+                Route.parse (Route.lazy (\() -> Route.s "deferred")) "/deferred"
+                    |> Expect.equal (Just ())
+        , test "custom codec with string validation" <|
+            \() ->
+                let
+                    nonEmptyString =
+                        Route.custom
+                            (\str ->
+                                if String.isEmpty str then
+                                    Nothing
+                                else
+                                    Just str
+                            )
+                            identity
+                in
+                Route.print nonEmptyString "hello"
+                    |> Expect.equal "/hello"
+        , test "withFragment roundtrip with Nothing" <|
+            \() ->
+                Route.parse Route.withFragment (Route.print Route.withFragment Nothing)
+                    |> Expect.equal (Just Nothing)
+        , test "float roundtrip with negative" <|
+            \() ->
+                Route.parse Route.float (Route.print Route.float -1.5)
+                    |> Expect.equal (Just -1.5)
+        , test "RouteParts record construction" <|
+            \() ->
+                let
+                    parts : RouteParts
+                    parts =
+                        { segments = [ "a", "b" ]
+                        , queryParams = Dict.fromList [ ( "k", "v" ) ]
+                        , fragment = Just "f"
+                        }
+                in
+                ( parts.segments, Dict.get "k" parts.queryParams, parts.fragment )
+                    |> Expect.equal ( [ "a", "b" ], Just "v", Just "f" )
+        ]
+
+
+stateRouteTests : Test
+stateRouteTests =
+    describe "stateRoute"
+        [ test "returns Just for Loaded" <|
+            \() ->
+                Router.stateRoute (Router.Loaded "home")
+                    |> Expect.equal (Just "home")
+        , test "returns Nothing for Loading" <|
+            \() ->
+                Router.stateRoute (Router.Loading "pending")
+                    |> Expect.equal Nothing
+        , test "returns Nothing for NotFound" <|
+            \() ->
+                Router.stateRoute Router.NotFound
+                    |> Expect.equal Nothing
+        , test "returns Nothing for Blocked" <|
+            \() ->
+                Router.stateRoute Router.Blocked
+                    |> Expect.equal Nothing
+        ]
+
+
+stateIsLoadingTests : Test
+stateIsLoadingTests =
+    describe "stateIsLoading"
+        [ test "returns True for Loading" <|
+            \() ->
+                Router.stateIsLoading (Router.Loading "route")
+                    |> Expect.equal True
+        , test "returns False for Loaded" <|
+            \() ->
+                Router.stateIsLoading (Router.Loaded "route")
+                    |> Expect.equal False
+        , test "returns False for NotFound" <|
+            \() ->
+                Router.stateIsLoading Router.NotFound
+                    |> Expect.equal False
+        , test "returns False for Blocked" <|
+            \() ->
+                Router.stateIsLoading Router.Blocked
+                    |> Expect.equal False
+        ]
+
+
+resolveGuardModelTests : Test
+resolveGuardModelTests =
+    describe "resolveGuardModel"
+        [ test "Allow sets Loaded state" <|
+            \() ->
+                let
+                    result =
+                        Router.resolveGuardModel Guard.Allow "home"
+                in
+                ( result.current, result.pending )
+                    |> Expect.equal ( Router.Loaded "home", Nothing )
+        , test "Redirect sets Blocked state" <|
+            \() ->
+                let
+                    result =
+                        Router.resolveGuardModel (Guard.Redirect "/login") "protected"
+                in
+                ( result.current, result.pending )
+                    |> Expect.equal ( Router.Blocked, Nothing )
+        , test "Block sets Blocked state" <|
+            \() ->
+                let
+                    result =
+                        Router.resolveGuardModel Guard.Block "restricted"
+                in
+                ( result.current, result.pending )
+                    |> Expect.equal ( Router.Blocked, Nothing )
+        ]
+
+
+applyUrlChangeTests : Test
+applyUrlChangeTests =
+    describe "applyUrlChange"
+        [ test "transitions to Loading with matched route" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) (Router.Loaded "old") (sampleUrl "/")
+                in
+                result.current
+                    |> Expect.equal (Router.Loading "home")
+        , test "sets previous from Loaded state" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) (Router.Loaded "old") (sampleUrl "/")
+                in
+                result.previous
+                    |> Expect.equal (Just "old")
+        , test "sets previous from Loading state" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) (Router.Loading "pending") (sampleUrl "/")
+                in
+                result.previous
+                    |> Expect.equal (Just "pending")
+        , test "sets previous to Nothing from NotFound" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) Router.NotFound (sampleUrl "/")
+                in
+                result.previous
+                    |> Expect.equal Nothing
+        , test "sets pending to matched route" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) (Router.Loaded "old") (sampleUrl "/")
+                in
+                result.pending
+                    |> Expect.equal (Just "home")
+        , test "uses notFound for unknown URL" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) (Router.Loaded "old") (sampleUrl "/unknown")
+                in
+                result.current
+                    |> Expect.equal (Router.Loading "not-found")
+        ]
+
+
+classifyExternalTests : Test
+classifyExternalTests =
+    describe "classifyExternal"
+        [ test "loads safe https URL" <|
+            \() ->
+                Router.classifyExternal "https://example.com"
+                    |> Expect.equal (Router.Load "https://example.com")
+        , test "loads safe http URL" <|
+            \() ->
+                Router.classifyExternal "http://example.com"
+                    |> Expect.equal (Router.Load "http://example.com")
+        , test "loads safe relative URL" <|
+            \() ->
+                Router.classifyExternal "/about"
+                    |> Expect.equal (Router.Load "/about")
+        , test "ignores javascript: URL" <|
+            \() ->
+                Router.classifyExternal "javascript:alert(1)"
+                    |> Expect.equal Router.Ignore
+        , test "ignores data: URL" <|
+            \() ->
+                Router.classifyExternal "data:text/html,<h1>hi</h1>"
+                    |> Expect.equal Router.Ignore
+        , test "ignores empty URL" <|
+            \() ->
+                Router.classifyExternal ""
+                    |> Expect.equal Router.Ignore
+        , test "loads mailto URL" <|
+            \() ->
+                Router.classifyExternal "mailto:user@example.com"
+                    |> Expect.equal (Router.Load "mailto:user@example.com")
+        , test "loads tel URL" <|
+            \() ->
+                Router.classifyExternal "tel:+1234567890"
+                    |> Expect.equal (Router.Load "tel:+1234567890")
+        ]
+
+
+constructorTests : Test
+constructorTests =
+    describe "Record constructors"
+        [ test "RouteParts constructor builds valid record" <|
+            \() ->
+                let
+                    parts =
+                        Route.RouteParts [ "a" ] Dict.empty Nothing
+                in
+                parts.segments
+                    |> Expect.equal [ "a" ]
+        , test "Config constructor builds valid config" <|
+            \() ->
+                let
+                    homeEntry =
+                        Router.route Route.top (\() -> "home") homeFromRoute
+
+                    config =
+                        Router.Config [ homeEntry ] (\_ -> "not-found") Router.PathRouting identity
+                in
+                config.mode
+                    |> Expect.equal Router.PathRouting
+        ]
+
+
+cmdHomeEntry : () -> Router.RouteEntry String {} String
+cmdHomeEntry () =
+    Router.route Route.top toHome homeFromRoute
+
+
+cmdHomeEntryWithOnEnter : () -> Router.RouteEntry String {} String
+cmdHomeEntryWithOnEnter () =
+    cmdHomeEntry ()
+        |> Router.withOnEnter identity
+
+
+cmdHomeEntryWithGuard : () -> Router.RouteEntry String {} String
+cmdHomeEntryWithGuard () =
+    cmdHomeEntry ()
+        |> Router.withGuard Guard.allow
+
+
+cmdGenerationTests : Test
+cmdGenerationTests =
+    describe "Cmd generation"
+        [ test "generateEnterCmd with no entry returns Cmd" <|
+            \() ->
+                let
+                    _ =
+                        Router.generateEnterCmd Nothing "home"
+                in
+                Expect.pass
+        , test "generateEnterCmd with entry but no onEnter hook" <|
+            \() ->
+                let
+                    _ =
+                        Router.generateEnterCmd (Just (cmdHomeEntry ())) "home"
+                in
+                Expect.pass
+        , test "generateEnterCmd with entry and onEnter hook" <|
+            \() ->
+                let
+                    _ =
+                        Router.generateEnterCmd (Just (cmdHomeEntryWithOnEnter ())) "home"
+                in
+                Expect.pass
+        , test "resolveGuardCmd with Allow" <|
+            \() ->
+                let
+                    _ =
+                        Router.resolveGuardCmd "home" Guard.Allow
+                in
+                Expect.pass
+        , test "resolveGuardCmd with Block" <|
+            \() ->
+                let
+                    _ =
+                        Router.resolveGuardCmd "home" Guard.Block
+                in
+                Expect.pass
+        , test "resolveGuardCmd with Redirect" <|
+            \() ->
+                let
+                    _ =
+                        Router.resolveGuardCmd "home" (Guard.Redirect "/login")
+                in
+                Expect.pass
+        , test "runGuardsForEntry with Nothing" <|
+            \() ->
+                let
+                    _ =
+                        Router.runGuardsForEntry Nothing "/test" "home" {}
+                in
+                Expect.pass
+        , test "runGuardsForEntry with entry but no guards" <|
+            \() ->
+                let
+                    _ =
+                        Router.runGuardsForEntry (Just (cmdHomeEntry ())) "/test" "home" {}
+                in
+                Expect.pass
+        , test "runGuardsForEntry with entry and guards" <|
+            \() ->
+                let
+                    _ =
+                        Router.runGuardsForEntry (Just (cmdHomeEntryWithGuard ())) "/test" "home" {}
+                in
+                Expect.pass
+        ]
+
+
+routeEntryQueryTests : Test
+routeEntryQueryTests =
+    describe "Route entry queries"
+        [ test "hasGuards returns False for entry without guards" <|
+            \() ->
+                Router.hasGuards (cmdHomeEntry ())
+                    |> Expect.equal False
+        , test "hasGuards returns True for entry with guards" <|
+            \() ->
+                Router.hasGuards (cmdHomeEntryWithGuard ())
+                    |> Expect.equal True
+        , test "hasOnEnter returns False for entry without onEnter" <|
+            \() ->
+                Router.hasOnEnter (cmdHomeEntry ())
+                    |> Expect.equal False
+        , test "hasOnEnter returns True for entry with onEnter" <|
+            \() ->
+                Router.hasOnEnter (cmdHomeEntryWithOnEnter ())
+                    |> Expect.equal True
+        , test "hasOnLeave returns False for entry without onLeave" <|
+            \() ->
+                Router.hasOnLeave (cmdHomeEntry ())
+                    |> Expect.equal False
+        , test "hasOnLeave returns True for entry with onLeave" <|
+            \() ->
+                Router.hasOnLeave (cmdHomeEntry () |> Router.withOnLeave identity)
+                    |> Expect.equal True
+        , test "routeCount returns correct count" <|
+            \() ->
+                Router.routeCount (testConfig ())
+                    |> Expect.equal 2
+        , test "routeCount with single route" <|
+            \() ->
+                Router.routeCount (Router.Config [ cmdHomeEntry () ] notFoundHandler Router.PathRouting identity)
+                    |> Expect.equal 1
+        ]
+
+
+printRouteTests : Test
+printRouteTests =
+    describe "printRoute"
+        [ test "prints known route" <|
+            \() ->
+                Router.printRoute (testConfig ()) "home"
+                    |> Expect.equal (Just "/")
+        , test "prints user route" <|
+            \() ->
+                Router.printRoute (testConfig ()) "alice"
+                    |> Expect.equal (Just "/users/alice")
+        , test "returns Nothing for unknown route" <|
+            \() ->
+                Router.printRoute (testConfig ()) "not-found"
+                    |> Expect.equal Nothing
+        ]
+
+
+helperCoverageTests : Test
+helperCoverageTests =
+    describe "Helper coverage"
+        [ test "testUsersRoute parses user path" <|
+            \() ->
+                Route.parse (testUsersRoute ()) "/users/alice"
+                    |> Expect.equal (Just "alice")
+        , test "testUsersRoute prints user path" <|
+            \() ->
+                Route.print (testUsersRoute ()) "alice"
+                    |> Expect.equal "/users/alice"
+        , test "cmdHomeEntry parses home" <|
+            \() ->
+                Router.hasGuards (cmdHomeEntry ())
+                    |> Expect.equal False
+        , test "cmdHomeEntryWithOnEnter has onEnter" <|
+            \() ->
+                Router.hasOnEnter (cmdHomeEntryWithOnEnter ())
+                    |> Expect.equal True
+        , test "cmdHomeEntryWithGuard has guards" <|
+            \() ->
+                Router.hasGuards (cmdHomeEntryWithGuard ())
+                    |> Expect.equal True
+        ]
+
+
+initStateTests : Test
+initStateTests =
+    describe "initState"
+        [ test "produces Loading state for matched URL" <|
+            \() ->
+                let
+                    state =
+                        Router.initState (testConfig ()) (sampleUrl "/")
+                in
+                state.current
+                    |> Expect.equal (Router.Loading "home")
+        , test "produces Loading state for unmatched URL" <|
+            \() ->
+                let
+                    state =
+                        Router.initState (testConfig ()) (sampleUrl "/unknown")
+                in
+                state.current
+                    |> Expect.equal (Router.Loading "not-found")
+        , test "sets previous to Nothing" <|
+            \() ->
+                let
+                    state =
+                        Router.initState (testConfig ()) (sampleUrl "/")
+                in
+                state.previous
+                    |> Expect.equal Nothing
+        , test "sets pending to Nothing" <|
+            \() ->
+                let
+                    state =
+                        Router.initState (testConfig ()) (sampleUrl "/")
+                in
+                state.pending
+                    |> Expect.equal Nothing
+        ]
+
+
+matchesRouteTests : Test
+matchesRouteTests =
+    describe "matchesRoute"
+        [ test "returns True for matching route entry" <|
+            \() ->
+                Router.matchesRoute (cmdHomeEntry ()) "home"
+                    |> Expect.equal True
+        , test "returns False for non-matching route entry" <|
+            \() ->
+                Router.matchesRoute (cmdHomeEntry ()) "not-found"
+                    |> Expect.equal False
+        ]
+
+
+linkHrefTests : Test
+linkHrefTests =
+    describe "linkHref"
+        [ test "PathRouting returns url unchanged" <|
+            \() ->
+                Router.linkHref Router.PathRouting "/users/alice"
+                    |> Expect.equal "/users/alice"
+        , test "HashRouting prepends hash" <|
+            \() ->
+                Router.linkHref Router.HashRouting "/users/alice"
+                    |> Expect.equal "#/users/alice"
+        , test "PathRouting with root" <|
+            \() ->
+                Router.linkHref Router.PathRouting "/"
+                    |> Expect.equal "/"
+        , test "HashRouting with root" <|
+            \() ->
+                Router.linkHref Router.HashRouting "/"
+                    |> Expect.equal "#/"
+        ]
+
+
+leaveActionTests : Test
+leaveActionTests =
+    describe "computeLeaveAction"
+        [ test "Loaded with matching entry and onLeave returns FireLeave" <|
+            \() ->
+                let
+                    entryWithLeave =
+                        cmdHomeEntry ()
+                            |> Router.withOnLeave identity
+
+                    config =
+                        Router.Config [ entryWithLeave ] notFoundHandler Router.PathRouting identity
+
+                    action =
+                        Router.computeLeaveAction config (Router.Loaded "home")
+                in
+                case action of
+                    Router.FireLeave r ->
+                        Expect.equal "home" r
+
+                    Router.NoLeave ->
+                        Expect.fail "Expected FireLeave but got NoLeave"
+        , test "Loaded with matching entry but no onLeave returns NoLeave" <|
+            \() ->
+                Router.computeLeaveAction (testConfig ()) (Router.Loaded "home")
+                    |> Expect.equal Router.NoLeave
+        , test "Loaded with no matching entry returns NoLeave" <|
+            \() ->
+                Router.computeLeaveAction (testConfig ()) (Router.Loaded "not-found")
+                    |> Expect.equal Router.NoLeave
+        , test "Loading returns NoLeave" <|
+            \() ->
+                Router.computeLeaveAction (testConfig ()) (Router.Loading "home")
+                    |> Expect.equal Router.NoLeave
+        , test "NotFound returns NoLeave" <|
+            \() ->
+                Router.computeLeaveAction (testConfig ()) Router.NotFound
+                    |> Expect.equal Router.NoLeave
+        , test "Blocked returns NoLeave" <|
+            \() ->
+                Router.computeLeaveAction (testConfig ()) Router.Blocked
+                    |> Expect.equal Router.NoLeave
+        ]
+
+
+guardActionTests : Test
+guardActionTests =
+    describe "computeGuardAction"
+        [ test "Allow returns EnterRoute" <|
+            \() ->
+                case Router.computeGuardAction Guard.Allow "home" of
+                    Router.EnterRoute r ->
+                        Expect.equal "home" r
+
+                    _ ->
+                        Expect.fail "Expected EnterRoute"
+        , test "Redirect returns RedirectTo" <|
+            \() ->
+                Router.computeGuardAction (Guard.Redirect "/login") "protected"
+                    |> Expect.equal (Router.RedirectTo "/login")
+        , test "Block returns BlockNavigation" <|
+            \() ->
+                Router.computeGuardAction Guard.Block "restricted"
+                    |> Expect.equal Router.BlockNavigation
+        ]
+
+
+matchPartsTests : Test
+matchPartsTests =
+    describe "matchParts"
+        [ test "matches home route via parts" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/"
+                in
+                Router.matchParts (testConfig ()).routes parts (sampleUrl "/") (testConfig ()).notFound
+                    |> Expect.equal "home"
+        , test "matches user route via parts" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/users/bob"
+                in
+                Router.matchParts (testConfig ()).routes parts (sampleUrl "/users/bob") (testConfig ()).notFound
+                    |> Expect.equal "bob"
+        , test "returns notFound when no route matches" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/unknown"
+                in
+                Router.matchParts (testConfig ()).routes parts (sampleUrl "/unknown") (testConfig ()).notFound
+                    |> Expect.equal "not-found"
+        ]
+
+
+paramConstructorTests : Test
+paramConstructorTests =
+    describe "Param constructor"
+        [ test "Param positional constructor creates working codec" <|
+            \() ->
+                let
+                    myParam =
+                        Route.Param { parse = String.toInt, print = String.fromInt }
+
+                    r =
+                        Route.requiredParam "n" myParam
+                in
+                Route.parse r "/?n=7"
+                    |> Expect.equal (Just 7)
+        , test "Param positional constructor prints correctly" <|
+            \() ->
+                let
+                    myParam =
+                        Route.Param { parse = String.toInt, print = String.fromInt }
+
+                    r =
+                        Route.requiredParam "n" myParam
+                in
+                Route.print r 7
+                    |> Expect.equal "/?n=7"
+        ]
+
+
+applyUrlChangeBlockedTests : Test
+applyUrlChangeBlockedTests =
+    describe "applyUrlChange with Blocked"
+        [ test "Blocked state sets previous to Nothing" <|
+            \() ->
+                let
+                    result =
+                        Router.applyUrlChange (testConfig ()) Router.Blocked (sampleUrl "/")
+                in
+                result.previous
+                    |> Expect.equal Nothing
+        ]
+
+
+routeConstructorTests : Test
+routeConstructorTests =
+    describe "Route constructor"
+        [ test "Route constructor creates working codec" <|
+            \() ->
+                let
+                    myRoute =
+                        Route.Route
+                            { parse = \parts ->
+                                case parts.segments of
+                                    "custom" :: rest ->
+                                        Just ( "matched", { parts | segments = rest } )
+
+                                    _ ->
+                                        Nothing
+                            , print = \value ->
+                                { segments = [ "custom" ]
+                                , queryParams = Dict.empty
+                                , fragment = Nothing
+                                }
+                            }
+                in
+                Route.parse myRoute "/custom"
+                    |> Expect.equal (Just "matched")
+        , test "Route constructor print works" <|
+            \() ->
+                let
+                    myRoute =
+                        Route.Route
+                            { parse = \parts -> Just ( "x", parts )
+                            , print = \_ ->
+                                { segments = [ "out" ]
+                                , queryParams = Dict.empty
+                                , fragment = Nothing
+                                }
+                            }
+                in
+                Route.print myRoute "anything"
+                    |> Expect.equal "/out"
+        ]
+
+
+mergePartsTests : Test
+mergePartsTests =
+    describe "mergeParts fragment precedence"
+        [ test "left fragment preserved when right has no fragment" <|
+            \() ->
+                let
+                    r =
+                        Route.withFragment
+                            |> Route.slash (Route.s "page")
+                in
+                Route.print r ( Just "sec", () )
+                    |> Expect.equal "/page#sec"
+        , test "right fragment overrides left fragment" <|
+            \() ->
+                let
+                    fragRoute =
+                        Route.withFragment
+                            |> Route.slash Route.withFragment
+                in
+                Route.print fragRoute ( Just "left", Just "right" )
+                    |> Expect.equal "/#right"
+        ]
+
+
+testModel : Router.RouteState String -> Router.Model String
+testModel state =
+    Router.Model state Nothing Router.testKey Nothing
+
+
+navKeyTests : Test
+navKeyTests =
+    describe "Nav.Key dependent functions"
+        [ test "Model positional constructor" <|
+            \() ->
+                let
+                    m =
+                        testModel (Router.Loaded "home")
+                in
+                m.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "init returns Loading state and Cmd" <|
+            \() ->
+                let
+                    ( model, _ ) =
+                        Router.init (testConfig ()) (sampleUrl "/") Router.testKey
+                in
+                model.current
+                    |> Expect.equal (Router.Loading "home")
+        , test "init sets previous to Nothing" <|
+            \() ->
+                let
+                    ( model, _ ) =
+                        Router.init (testConfig ()) (sampleUrl "/") Router.testKey
+                in
+                model.previous
+                    |> Expect.equal Nothing
+        , test "update UrlChanged transitions state" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.UrlChanged (sampleUrl "/users/bob")) model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loading "bob")
+        , test "update UrlRequested Internal" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.UrlRequested (Browser.Internal (sampleUrl "/users/alice"))) model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "update UrlRequested External safe" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.UrlRequested (Browser.External "https://example.com")) model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "update UrlRequested External unsafe" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.UrlRequested (Browser.External "javascript:alert(1)")) model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "update GuardResolved Allow" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loading "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.GuardResolved "home" Guard.Allow) model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "update GuardResolved Redirect" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loading "protected")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.GuardResolved "protected" (Guard.Redirect "/login")) model {}
+                in
+                newModel.current
+                    |> Expect.equal Router.Blocked
+        , test "update GuardResolved Block" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loading "restricted")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.GuardResolved "restricted" Guard.Block) model {}
+                in
+                newModel.current
+                    |> Expect.equal Router.Blocked
+        , test "update UserMsg does nothing" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.UserMsg "msg") model {}
+                in
+                newModel.current
+                    |> Expect.equal (Router.Loaded "home")
+        , test "subscriptions returns Sub.none equivalent" <|
+            \() ->
+                let
+                    _ =
+                        Router.subscriptions (testConfig ()) (testModel (Router.Loaded "home"))
+                in
+                Expect.pass
+        , test "pushRoute produces a Cmd" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    _ =
+                        Router.pushRoute (Route.s "about") () model
+                in
+                Expect.pass
+        , test "replaceRoute produces a Cmd" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loaded "home")
+
+                    _ =
+                        Router.replaceRoute (Route.s "about") () model
+                in
+                Expect.pass
+        , test "currentRoute returns Just for Loaded model" <|
+            \() ->
+                Router.currentRoute (testModel (Router.Loaded "home"))
+                    |> Expect.equal (Just "home")
+        , test "currentRoute returns Nothing for Loading model" <|
+            \() ->
+                Router.currentRoute (testModel (Router.Loading "pending"))
+                    |> Expect.equal Nothing
+        , test "isLoading returns True for Loading model" <|
+            \() ->
+                Router.isLoading (testModel (Router.Loading "route"))
+                    |> Expect.equal True
+        , test "isLoading returns False for Loaded model" <|
+            \() ->
+                Router.isLoading (testModel (Router.Loaded "route"))
+                    |> Expect.equal False
+        , test "link produces Html for PathRouting" <|
+            \() ->
+                let
+                    _ =
+                        Router.link (testConfig ()) Route.top () [] []
+                in
+                Expect.pass
+        , test "link produces Html for HashRouting" <|
+            \() ->
+                let
+                    _ =
+                        Router.link (testHashConfig ()) Route.top () [] []
+                in
+                Expect.pass
+        , test "generateLeaveCmd with Loaded state and onLeave" <|
+            \() ->
+                let
+                    entryWithLeave =
+                        cmdHomeEntry ()
+                            |> Router.withOnLeave identity
+
+                    config =
+                        Router.Config [ entryWithLeave ] notFoundHandler Router.PathRouting identity
+
+                    model =
+                        { current = Router.Loaded "home"
+                        , previous = Nothing
+                        , key = Router.testKey
+                        , pending = Nothing
+                        }
+
+                    -- handleUrlChanged internally calls generateLeaveCmd
+                    ( _, _ ) =
+                        Router.update config (Router.UrlChanged (sampleUrl "/users/bob")) model {}
+                in
+                Expect.pass
+        , test "generateLeaveCmd with Loaded state and no onLeave" <|
+            \() ->
+                let
+                    model =
+                        { current = Router.Loaded "home"
+                        , previous = Nothing
+                        , key = Router.testKey
+                        , pending = Nothing
+                        }
+
+                    ( _, _ ) =
+                        Router.update (testConfig ()) (Router.UrlChanged (sampleUrl "/users/bob")) model {}
+                in
+                Expect.pass
+        , test "generateLeaveCmd with non-Loaded state" <|
+            \() ->
+                let
+                    model =
+                        { current = Router.Loading "home"
+                        , previous = Nothing
+                        , key = Router.testKey
+                        , pending = Nothing
+                        }
+
+                    ( _, _ ) =
+                        Router.update (testConfig ()) (Router.UrlChanged (sampleUrl "/users/bob")) model {}
+                in
+                Expect.pass
         ]
