@@ -71,7 +71,7 @@ formatExtraParams params =
 
 formatPair : ( String, String ) -> String
 formatPair ( key, value ) =
-    key ++ "=" ++ value
+    Url.percentEncode key ++ "=" ++ Url.percentEncode value
 
 
 appendParams : String -> String -> String
@@ -157,8 +157,10 @@ parseQueryPair pair =
 
         idx :: _ ->
             Just
-                ( String.left idx pair
-                , String.dropLeft (idx + 1) pair
+                ( Url.percentDecode (String.left idx pair)
+                    |> Maybe.withDefault (String.left idx pair)
+                , Url.percentDecode (String.dropLeft (idx + 1) pair)
+                    |> Maybe.withDefault (String.dropLeft (idx + 1) pair)
                 )
 
 

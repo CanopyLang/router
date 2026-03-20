@@ -7,6 +7,7 @@ module Router exposing
     , RoutingMode(..)
     , route
     , withGuard
+    , withGuardTimeout
     , withOnEnter
     , withOnLeave
     , init
@@ -155,6 +156,7 @@ type RouteEntry route model msg
         { parse : Url -> Maybe route
         , print : route -> Maybe String
         , guards : List (Guard model)
+        , guardTimeout : Maybe Float
         , onEnter : Maybe (route -> msg)
         , onLeave : Maybe (route -> msg)
         }
@@ -175,6 +177,7 @@ route codec toRoute fromRoute =
         { parse = parseWithCodec codec toRoute
         , print = printWithCodec codec fromRoute
         , guards = []
+        , guardTimeout = Nothing
         , onEnter = Nothing
         , onLeave = Nothing
         }
@@ -223,6 +226,20 @@ printWithCodec codec fromRoute routeVal =
 withGuard : Guard model -> RouteEntry route model msg -> RouteEntry route model msg
 withGuard guard (RouteEntry entry) =
     RouteEntry { entry | guards = entry.guards ++ [ guard ] }
+
+
+{-| Set a timeout (in milliseconds) for guard evaluation on a route entry.
+
+If all guards do not resolve within the given time, the navigation is
+blocked with `Block` — the same effect as a guard returning `Block`.
+
+    route homeCodec Home (always (Just ()))
+        |> withGuard authGuard
+        |> withGuardTimeout 5000  -- block if guard takes more than 5 seconds
+-}
+withGuardTimeout : Float -> RouteEntry route model msg -> RouteEntry route model msg
+withGuardTimeout ms (RouteEntry entry) =
+    RouteEntry { entry | guardTimeout = Just ms }
 
 
 {-| Add an onEnter hook. Fires after the route is loaded.
@@ -694,8 +711,26 @@ runGuardsForEntry maybeEntry url routeVal appModel =
                     resolveGuardCmd routeVal Allow
 
                 guards ->
-                    Guard.all guards url appModel
-                        |> Task.perform (\result -> GuardResolved routeVal result)
+                    let
+                        guardTask =
+                            Guard.all guards url appModel
+                    in
+                    case entry.guardTimeout of
+                        Nothing ->
+                            guardTask
+                                |> Task.perform (\result -> GuardResolved routeVal result)
+
+                        Just timeoutMs ->
+                            RouterFFI.raceWithTimeout timeoutMs guardTask
+                                |> Task.perform
+                                    (\maybeResult ->
+                                        case maybeResult of
+                                            Just result ->
+                                                GuardResolved routeVal result
+
+                                            Nothing ->
+                                                GuardResolved routeVal Block
+                                    )
 
 
 resolveGuardCmd : route -> GuardResult -> Cmd (Msg route msg)
