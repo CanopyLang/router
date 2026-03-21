@@ -24,6 +24,7 @@ module Router.Route exposing
     , lazy
     , emptyParts
     , fromUrlPath
+    , queryParamList
     )
 
 
@@ -85,10 +86,15 @@ type Route a
 
 
 {-| Internal representation of a URL broken into components for parsing/printing.
+
+`queryParams` holds the last value for each key (for backwards-compatible
+single-value lookups). `multiQueryParams` holds all values for every key,
+enabling multi-value query parameter support (e.g. `?tag=a&tag=b`).
 -}
 type alias RouteParts =
     { segments : List String
     , queryParams : Dict String String
+    , multiQueryParams : Dict String (List String)
     , fragment : Maybe String
     }
 
@@ -428,6 +434,20 @@ printQueryParam key printFn maybeValue =
             emptyParts
 
 
+{-| Get all values for a query parameter. Returns an empty list if the
+parameter is absent. Use this when a parameter can appear multiple times
+(e.g., `?tag=a&tag=b`).
+
+    queryParamList "tag" parts == [ "a", "b" ]
+
+Unlike `queryParam` (which keeps only the last value), this returns every
+occurrence in document order.
+-}
+queryParamList : String -> RouteParts -> List String
+queryParamList key parts =
+    Maybe.withDefault [] (Dict.get key parts.multiQueryParams)
+
+
 {-| A required query parameter. Parsing fails if the key is missing.
 -}
 requiredParam : String -> Param a -> Route a
@@ -571,6 +591,7 @@ emptyParts : RouteParts
 emptyParts =
     { segments = []
     , queryParams = Dict.empty
+    , multiQueryParams = Dict.empty
     , fragment = Nothing
     }
 
@@ -588,6 +609,7 @@ fromUrlPath urlString =
     in
     { segments = splitPath pathStr
     , queryParams = parseQueryString queryStr
+    , multiQueryParams = parseQueryStringMulti queryStr
     , fragment = frag
     }
 
@@ -636,6 +658,32 @@ parseQueryString maybeQs =
                 |> Dict.fromList
 
 
+{-| Parse a query string into a multi-value dict, preserving all values for
+each key. For `?tag=a&tag=b`, this produces `Dict.fromList [("tag", ["a", "b"])]`.
+-}
+parseQueryStringMulti : Maybe String -> Dict String (List String)
+parseQueryStringMulti maybeQs =
+    case maybeQs of
+        Nothing ->
+            Dict.empty
+
+        Just qs ->
+            qs
+                |> String.split "&"
+                |> List.filterMap parseQueryPair
+                |> List.foldl insertMultiValue Dict.empty
+
+
+insertMultiValue : ( String, String ) -> Dict String (List String) -> Dict String (List String)
+insertMultiValue ( key, value ) dict =
+    case Dict.get key dict of
+        Just existing ->
+            Dict.insert key (existing ++ [ value ]) dict
+
+        Nothing ->
+            Dict.insert key [ value ] dict
+
+
 parseQueryPair : String -> Maybe ( String, String )
 parseQueryPair pair =
     case String.indexes "=" pair of
@@ -653,6 +701,7 @@ mergeParts : RouteParts -> RouteParts -> RouteParts
 mergeParts left right =
     { segments = left.segments ++ right.segments
     , queryParams = Dict.union left.queryParams right.queryParams
+    , multiQueryParams = Dict.union left.multiQueryParams right.multiQueryParams
     , fragment =
         case right.fragment of
             Just _ ->

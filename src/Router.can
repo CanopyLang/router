@@ -261,6 +261,10 @@ withOnLeave hook (RouteEntry entry) =
 
 
 {-| Initialize the router. Call this in your application's init function.
+
+If the initial route has no guards, the router starts in the `Loaded` state
+immediately — no `Loading` flicker. Routes with guards still start in
+`Loading` while their guards resolve.
 -}
 init : Config route model msg -> Url -> Nav.Key -> ( Model route, Cmd (Msg route msg) )
 init config url key =
@@ -268,15 +272,32 @@ init config url key =
         matchedRoute =
             matchUrl config url
 
+        entry =
+            findEntry config matchedRoute
+
+        entryHasGuards =
+            case entry of
+                Just e ->
+                    hasGuards e
+
+                Nothing ->
+                    False
+
+        ( initialState, cmd ) =
+            if entryHasGuards then
+                ( Loading matchedRoute, resolveGuardCmd matchedRoute Allow )
+
+            else
+                ( Loaded matchedRoute
+                , generateEnterCmd entry matchedRoute
+                )
+
         model =
-            { current = Loading matchedRoute
+            { current = initialState
             , previous = Nothing
             , key = key
             , pending = Nothing
             }
-
-        cmd =
-            resolveGuardCmd matchedRoute Allow
     in
     ( model, cmd )
 
@@ -343,7 +364,7 @@ handleGuardResolved : Config route model msg -> route -> GuardResult -> Model ro
 handleGuardResolved config routeVal result model =
     let
         modelUpdate =
-            resolveGuardModel result routeVal
+            resolveGuardModel result routeVal model.current
 
         newModel =
             { model
@@ -506,15 +527,21 @@ without producing any Cmd. Returns the updated RouteState and pending flag.
 
 This extracts the decision logic from handleGuardResolved so it can be
 tested without a Nav.Key.
+
+When a guard returns `Redirect`, the current state is preserved unchanged —
+the app never sees a `Blocked` frame before the redirect navigation fires.
+This eliminates the one-frame flash that would otherwise occur.
 -}
-resolveGuardModel : GuardResult -> route -> { current : RouteState route, pending : Maybe route }
-resolveGuardModel result routeVal =
+resolveGuardModel : GuardResult -> route -> RouteState route -> { current : RouteState route, pending : Maybe route }
+resolveGuardModel result routeVal currentState =
     case result of
         Allow ->
             { current = Loaded routeVal, pending = Nothing }
 
         Redirect _ ->
-            { current = Blocked, pending = Nothing }
+            -- Do not set Blocked: the redirect navigation cmd fires immediately,
+            -- so the app should not observe a Blocked frame.
+            { current = currentState, pending = Nothing }
 
         Block ->
             { current = Blocked, pending = Nothing }
@@ -537,14 +564,35 @@ applyUrlChange config currentState url =
 
 {-| Compute the initial route state from a URL, without requiring Nav.Key.
 Returns the initial RouteState and matched route.
+
+When the matched route has no guards, the state starts as `Loaded` immediately.
+Routes with guards start as `Loading` while guards resolve.
 -}
 initState : Config route model msg -> Url -> { current : RouteState route, previous : Maybe route, pending : Maybe route }
 initState config url =
     let
         matchedRoute =
             matchUrl config url
+
+        entry =
+            findEntry config matchedRoute
+
+        entryHasGuards =
+            case entry of
+                Just e ->
+                    hasGuards e
+
+                Nothing ->
+                    False
+
+        initialState =
+            if entryHasGuards then
+                Loading matchedRoute
+
+            else
+                Loaded matchedRoute
     in
-    { current = Loading matchedRoute
+    { current = initialState
     , previous = Nothing
     , pending = Nothing
     }

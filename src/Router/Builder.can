@@ -101,9 +101,13 @@ fromUrl url =
 
         queryDict =
             parseQuery url.query
+
+        multiQueryDict =
+            parseQueryMulti url.query
     in
     { segments = splitPath pathStr
     , queryParams = queryDict
+    , multiQueryParams = multiQueryDict
     , fragment = url.fragment
     }
 
@@ -147,6 +151,29 @@ parseQuery maybeQuery =
                 |> String.split "&"
                 |> List.filterMap parseQueryPair
                 |> Dict.fromList
+
+
+parseQueryMulti : Maybe String -> Dict String (List String)
+parseQueryMulti maybeQuery =
+    case maybeQuery of
+        Nothing ->
+            Dict.empty
+
+        Just qs ->
+            qs
+                |> String.split "&"
+                |> List.filterMap parseQueryPair
+                |> List.foldl insertMultiValue Dict.empty
+
+
+insertMultiValue : ( String, String ) -> Dict String (List String) -> Dict String (List String)
+insertMultiValue ( key, value ) dict =
+    case Dict.get key dict of
+        Just existing ->
+            Dict.insert key (existing ++ [ value ]) dict
+
+        Nothing ->
+            Dict.insert key [ value ] dict
 
 
 parseQueryPair : String -> Maybe ( String, String )

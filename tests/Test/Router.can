@@ -82,6 +82,8 @@ tests =
         , routeConstructorTests
         , mergePartsTests
         , navKeyTests
+        , queryParamListTests
+        , redirectNoBlockedTests
         ]
 
 
@@ -530,6 +532,7 @@ builderTests =
                 Builder.toUrlString
                     { segments = [ "a", "b" ]
                     , queryParams = Dict.singleton "k" "v"
+                    , multiQueryParams = Dict.empty
                     , fragment = Just "f"
                     }
                     |> Expect.equal "/a/b?k=v#f"
@@ -538,6 +541,7 @@ builderTests =
                 Builder.toUrlString
                     { segments = [ "path" ]
                     , queryParams = Dict.empty
+                    , multiQueryParams = Dict.empty
                     , fragment = Nothing
                     }
                     |> Expect.equal "/path"
@@ -991,6 +995,7 @@ builderExtraTests =
                 Builder.toUrlString
                     { segments = []
                     , queryParams = Dict.empty
+                    , multiQueryParams = Dict.empty
                     , fragment = Just "section"
                     }
                     |> Expect.equal "/#section"
@@ -999,6 +1004,7 @@ builderExtraTests =
                 Builder.toUrlString
                     { segments = []
                     , queryParams = Dict.fromList [ ( "a", "1" ) ]
+                    , multiQueryParams = Dict.empty
                     , fragment = Nothing
                     }
                     |> Expect.equal "/?a=1"
@@ -1568,6 +1574,7 @@ routeCodecExtraTests =
                     parts =
                         { segments = [ "a", "b" ]
                         , queryParams = Dict.fromList [ ( "k", "v" ) ]
+                        , multiQueryParams = Dict.empty
                         , fragment = Just "f"
                         }
                 in
@@ -1627,23 +1634,25 @@ resolveGuardModelTests =
             \() ->
                 let
                     result =
-                        Router.resolveGuardModel Guard.Allow "home"
+                        Router.resolveGuardModel Guard.Allow "home" (Router.Loading "home")
                 in
                 ( result.current, result.pending )
                     |> Expect.equal ( Router.Loaded "home", Nothing )
-        , test "Redirect sets Blocked state" <|
+        , test "Redirect preserves current state (no Blocked flash)" <|
             \() ->
                 let
+                    -- When a redirect fires, the current state stays as-is so the
+                    -- app never sees a Blocked frame before navigation completes.
                     result =
-                        Router.resolveGuardModel (Guard.Redirect "/login") "protected"
+                        Router.resolveGuardModel (Guard.Redirect "/login") "protected" (Router.Loading "protected")
                 in
                 ( result.current, result.pending )
-                    |> Expect.equal ( Router.Blocked, Nothing )
+                    |> Expect.equal ( Router.Loading "protected", Nothing )
         , test "Block sets Blocked state" <|
             \() ->
                 let
                     result =
-                        Router.resolveGuardModel Guard.Block "restricted"
+                        Router.resolveGuardModel Guard.Block "restricted" (Router.Loading "restricted")
                 in
                 ( result.current, result.pending )
                     |> Expect.equal ( Router.Blocked, Nothing )
@@ -1749,7 +1758,7 @@ constructorTests =
             \() ->
                 let
                     parts =
-                        Route.RouteParts [ "a" ] Dict.empty Nothing
+                        Route.RouteParts [ "a" ] Dict.empty Dict.empty Nothing
                 in
                 parts.segments
                     |> Expect.equal [ "a" ]
@@ -1938,22 +1947,42 @@ helperCoverageTests =
 initStateTests : Test
 initStateTests =
     describe "initState"
-        [ test "produces Loading state for matched URL" <|
+        [ test "produces Loaded state for matched URL with no guards" <|
             \() ->
                 let
                     state =
                         Router.initState (testConfig ()) (sampleUrl "/")
                 in
+                -- Routes without guards resolve synchronously to Loaded — no flicker.
                 state.current
-                    |> Expect.equal (Router.Loading "home")
-        , test "produces Loading state for unmatched URL" <|
+                    |> Expect.equal (Router.Loaded "home")
+        , test "produces Loaded state for unmatched URL (notFound has no guards)" <|
             \() ->
                 let
                     state =
                         Router.initState (testConfig ()) (sampleUrl "/unknown")
                 in
                 state.current
-                    |> Expect.equal (Router.Loading "not-found")
+                    |> Expect.equal (Router.Loaded "not-found")
+        , test "produces Loading state for URL with guards" <|
+            \() ->
+                let
+                    guardedEntry =
+                        Router.route Route.top (\() -> "home") homeFromRoute
+                            |> Router.withGuard Guard.allow
+
+                    config =
+                        { routes = [ guardedEntry ]
+                        , notFound = notFoundHandler
+                        , mode = Router.PathRouting
+                        , onRouteChange = identity
+                        }
+
+                    state =
+                        Router.initState config (sampleUrl "/")
+                in
+                state.current
+                    |> Expect.equal (Router.Loading "home")
         , test "sets previous to Nothing" <|
             \() ->
                 let
@@ -2166,6 +2195,7 @@ routeConstructorTests =
                             , print = \value ->
                                 { segments = [ "custom" ]
                                 , queryParams = Dict.empty
+                                , multiQueryParams = Dict.empty
                                 , fragment = Nothing
                                 }
                             }
@@ -2181,6 +2211,7 @@ routeConstructorTests =
                             , print = \_ ->
                                 { segments = [ "out" ]
                                 , queryParams = Dict.empty
+                                , multiQueryParams = Dict.empty
                                 , fragment = Nothing
                                 }
                             }
@@ -2230,14 +2261,15 @@ navKeyTests =
                 in
                 m.current
                     |> Expect.equal (Router.Loaded "home")
-        , test "init returns Loading state and Cmd" <|
+        , test "init returns Loaded state for route without guards" <|
             \() ->
                 let
                     ( model, _ ) =
                         Router.init (testConfig ()) (sampleUrl "/") Router.testKey
                 in
+                -- Routes without guards resolve immediately to Loaded — no Loading flicker.
                 model.current
-                    |> Expect.equal (Router.Loading "home")
+                    |> Expect.equal (Router.Loaded "home")
         , test "init sets previous to Nothing" <|
             \() ->
                 let
@@ -2301,7 +2333,7 @@ navKeyTests =
                 in
                 newModel.current
                     |> Expect.equal (Router.Loaded "home")
-        , test "update GuardResolved Redirect" <|
+        , test "update GuardResolved Redirect preserves state (no flash)" <|
             \() ->
                 let
                     model =
@@ -2310,8 +2342,10 @@ navKeyTests =
                     ( newModel, _ ) =
                         Router.update (testConfig ()) (Router.GuardResolved "protected" (Guard.Redirect "/login")) model {}
                 in
+                -- Redirect should NOT produce Blocked — state stays as Loading
+                -- so the app never sees a Blocked frame before the redirect navigation.
                 newModel.current
-                    |> Expect.equal Router.Blocked
+                    |> Expect.equal (Router.Loading "protected")
         , test "update GuardResolved Block" <|
             \() ->
                 let
@@ -2441,4 +2475,95 @@ navKeyTests =
                         Router.update (testConfig ()) (Router.UrlChanged (sampleUrl "/users/bob")) model {}
                 in
                 Expect.pass
+        ]
+
+
+
+-- QUERY PARAM LIST TESTS
+
+
+queryParamListTests : Test
+queryParamListTests =
+    describe "queryParamList"
+        [ test "returns all values for a repeated param" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/search?tag=a&tag=b"
+                in
+                Route.queryParamList "tag" parts
+                    |> Expect.equal [ "a", "b" ]
+        , test "returns empty list when param is absent" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/search?other=x"
+                in
+                Route.queryParamList "missing" parts
+                    |> Expect.equal []
+        , test "returns single value list when param appears once" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/search?tag=only"
+                in
+                Route.queryParamList "tag" parts
+                    |> Expect.equal [ "only" ]
+        , test "returns values in document order" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/?x=1&x=2&x=3"
+                in
+                Route.queryParamList "x" parts
+                    |> Expect.equal [ "1", "2", "3" ]
+        , test "queryParam still returns last value (backwards compat)" <|
+            \() ->
+                let
+                    parts =
+                        Route.fromUrlPath "/?tag=a&tag=b"
+                in
+                -- The existing single-value dict stores the last occurrence
+                Dict.get "tag" parts.queryParams
+                    |> Expect.equal (Just "b")
+        , test "empty parts returns empty list" <|
+            \() ->
+                Route.queryParamList "tag" Route.emptyParts
+                    |> Expect.equal []
+        ]
+
+
+
+-- REDIRECT NO-BLOCKED TESTS
+
+
+redirectNoBlockedTests : Test
+redirectNoBlockedTests =
+    describe "Redirect guard does not produce Blocked state"
+        [ test "resolveGuardModel Redirect preserves Loading state" <|
+            \() ->
+                let
+                    result =
+                        Router.resolveGuardModel (Guard.Redirect "/login") "protected" (Router.Loading "protected")
+                in
+                result.current
+                    |> Expect.equal (Router.Loading "protected")
+        , test "resolveGuardModel Redirect preserves Loaded state" <|
+            \() ->
+                let
+                    result =
+                        Router.resolveGuardModel (Guard.Redirect "/login") "protected" (Router.Loaded "old")
+                in
+                result.current
+                    |> Expect.equal (Router.Loaded "old")
+        , test "update GuardResolved Redirect does not produce Blocked" <|
+            \() ->
+                let
+                    model =
+                        testModel (Router.Loading "protected")
+
+                    ( newModel, _ ) =
+                        Router.update (testConfig ()) (Router.GuardResolved "protected" (Guard.Redirect "/login")) model {}
+                in
+                Expect.notEqual newModel.current Router.Blocked
         ]
